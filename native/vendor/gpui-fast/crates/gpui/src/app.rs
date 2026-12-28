@@ -2087,6 +2087,16 @@ impl App {
         self.platform.text_scale_factor()
     }
 
+    /// Reads text or a fallback format off the UI thread when the platform supports it.
+    #[cfg(target_os = "linux")]
+    pub fn read_selection_async(
+        &self,
+        primary: bool,
+        fallback: Option<&'static str>,
+    ) -> Option<Task<(String, Vec<u8>)>> {
+        self.platform.read_selection_async(primary, fallback)
+    }
+
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_clipboard()

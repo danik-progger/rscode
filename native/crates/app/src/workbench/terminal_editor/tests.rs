@@ -367,6 +367,32 @@ fn terminal_focused(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTe
     workbench.update_in(cx, |workbench, window, _| workbench.terminal_view.focus.is_focused(window))
 }
 
+/// X11 can deliver the selection after the command returns or after the user moves focus.
+#[gpui::test]
+fn delayed_terminal_paste_checks_the_text_and_focus(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = paste_workbench(cx, "delayed-paste", "");
+    let id = workbench.read_with(cx, |w, _| w.active_terminal_editor().unwrap());
+    for move_focus in [false, true] {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let read = cx.spawn(move |_| async move { receiver.await.unwrap() });
+        workbench.update_in(cx, |w, window, cx| drop(w.await_terminal_paste(id, read, false, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(pasted(), "");
+        if move_focus {
+            focus_elsewhere(&workbench, cx);
+        }
+        sender.send(("a\nb".to_owned(), Vec::new())).unwrap();
+        cx.run_until_parked();
+        assert_eq!(dialog_messages(&workbench, cx).len(), usize::from(!move_focus));
+        if !move_focus {
+            workbench.update(cx, |w, cx| w.close_custom_dialog(0, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(pasted(), if move_focus { "" } else { "a\rb" });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// terminal.clipboard.contribution.ts `paste` and `handleMouseEvent` (`rightClickBehavior: paste`) go through
 /// terminalClipboard.ts `shouldPasteTerminalText`: a trailing newline is dropped, more lines ask first.
 #[gpui::test]

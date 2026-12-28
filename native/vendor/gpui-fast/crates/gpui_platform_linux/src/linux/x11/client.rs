@@ -243,7 +243,7 @@ pub(crate) struct X11ClientState {
     pub(crate) supports_xinput_gestures: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
-    pub(crate) clipboard: Clipboard,
+    pub(crate) clipboard: std::sync::Arc<Clipboard>,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
     pub(crate) fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut,
@@ -559,7 +559,7 @@ impl X11Connection {
 
                 supports_xinput_gestures,
 
-                clipboard,
+                clipboard: std::sync::Arc::new(clipboard),
                 clipboard_item: None,
                 xdnd_state: Xdnd::default(),
                 fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut::default(),
@@ -1926,6 +1926,28 @@ impl X11Client {
             .get_format(format, clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (custom format)")
             .log_with_level(log::Level::Debug)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_selection_async(
+        &self,
+        primary: bool,
+        fallback: Option<&'static str>,
+    ) -> gpui::Task<(String, Vec<u8>)> {
+        let clipboard = self.0.borrow().clipboard.clone();
+        let executor = self.with_common(|c| c.foreground_executor.background_executor());
+        executor.spawn(async move {
+            let selection = if primary {
+                clipboard::ClipboardKind::Primary
+            } else {
+                clipboard::ClipboardKind::Clipboard
+            };
+            clipboard
+                .get_text_or_format(selection, fallback)
+                .context("X11: Failed to read selection")
+                .log_with_level(log::Level::Debug)
+                .unwrap_or_default()
+        })
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {

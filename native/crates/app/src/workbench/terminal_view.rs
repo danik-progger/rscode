@@ -677,6 +677,9 @@ impl Workbench {
         self.commands.register("workbench.action.terminal.pasteSelection", |workbench, _, window, cx| {
             // An empty selection clipboard is the empty string, which `_paste` still pastes and focuses for.
             let Some(id) = workbench.terminal_view.active_instance_id() else { return Outcome::done() };
+            if let Some(read) = cx.read_selection_async(true, None) {
+                return workbench.await_terminal_paste(id, read, false, window, cx);
+            }
             let text = cx.read_from_primary().and_then(|item| item.text()).unwrap_or_default();
             workbench.paste_into_terminal(id, text, window, cx)
         });
@@ -2117,6 +2120,10 @@ impl Workbench {
     /// terminal.clipboard.contribution.ts `paste`: the clipboard's text, else the path of the first resource copied to
     /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        #[cfg(target_os = "linux")]
+        if let Some(read) = cx.read_selection_async(false, Some(crate::clipboard::FILE_FORMAT)) {
+            return self.await_terminal_paste(id, read, false, window, cx);
+        }
         let mut text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         if text.is_empty()
             && let Some(path) = crate::clipboard::first_file_resource(cx)
@@ -2124,6 +2131,41 @@ impl Workbench {
             text = path.to_string_lossy().into_owned();
         }
         self.paste_into_terminal(id, text, window, cx)
+    }
+
+    /// An X11 owner (including GTK in this process) may need our event loop to answer.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn await_terminal_paste(&self, id: u32, read: gpui::Task<(String, Vec<u8>)>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let focus = window.focused(cx);
+        let (done, pending) = oneshot::channel();
+        cx.spawn_in(window, async move |workbench, cx| {
+            let (mut text, files) = read.await;
+            if text.is_empty() && let Some(path) = crate::clipboard::first_file_in(&files) {
+                text = path.to_string_lossy().into_owned();
+            }
+            let outcome = workbench.update_in(cx, |workbench, window, cx| {
+                if workbench.terminal_view.active_instance_id() != Some(id) || window.focused(cx) != focus {
+                    return Outcome::done();
+                }
+                if middle_selection {
+                    if text.is_empty() {
+                        workbench.sync_terminals_to_host();
+                    } else {
+                        workbench.deliver_paste(id, &text, window, cx);
+                    }
+                    return Outcome::done();
+                }
+                workbench.paste_into_terminal(id, text, window, cx)
+            });
+            let result = match outcome {
+                Ok(Outcome::Ready(result)) => result,
+                Ok(Outcome::Pending(answer)) => answer.await.unwrap_or(Ok(Value::Null)),
+                Err(_) => return,
+            };
+            let _ = done.send(result);
+        })
+        .detach();
+        Outcome::Pending(pending)
     }
 
     /// terminal.clipboard.contribution.ts `_paste` after the checks: `this._ctx.instance.focus()` makes the paste's
@@ -2584,7 +2626,14 @@ impl Workbench {
         if event.button == MouseButton::Middle {
             if self.setting("terminal.integrated.middleClickBehavior") == "paste" {
                 drop(self.paste_clipboard_into_terminal(id, window, cx));
-            } else if let Some(text) = selection_clipboard_text(cx) {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(read) = cx.read_selection_async(true, None) {
+                drop(self.await_terminal_paste(id, read, true, window, cx));
+                return;
+            }
+            if let Some(text) = selection_clipboard_text(cx) {
                 self.deliver_paste(id, &text, window, cx);
             } else {
                 // terminalInstance.ts `focus()` tells the host about the active terminal.

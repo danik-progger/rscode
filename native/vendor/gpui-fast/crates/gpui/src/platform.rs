@@ -579,6 +579,17 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
+    /// Some backends have to wait for a selection owner, possibly on this very UI thread.
+    /// Returns the text or, if absent, the requested fallback format's bytes.
+    #[cfg(target_os = "linux")]
+    fn read_selection_async(
+        &self,
+        _primary: bool,
+        _fallback: Option<&'static str>,
+    ) -> Option<Task<(String, Vec<u8>)>> {
+        None
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 

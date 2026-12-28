@@ -305,6 +305,7 @@ impl Inner {
 
         let highest_precedence_format =
             match self.read_single(&reader, selection, self.atoms.TARGETS) {
+                Err(err @ Error::Unknown { .. }) => return Err(err),
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
@@ -463,8 +464,8 @@ impl Inner {
                 ),
             }
         }
-        log::info!("Time-out hit while reading the clipboard.");
-        Err(Error::ContentNotAvailable)
+        // An unresponsive owner cannot answer another request for each fallback format.
+        Err(Error::unknown("Timed out waiting for the X11 selection owner"))
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -1064,25 +1065,57 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
-    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
-        let text_format_atoms: &[Atom] = &[
+    fn text_formats(&self) -> [Atom; 6] {
+        [
             self.inner.atoms.UTF8_STRING,
             self.inner.atoms.UTF8_MIME_0,
             self.inner.atoms.UTF8_MIME_1,
             self.inner.atoms.STRING,
             self.inner.atoms.TEXT,
             self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        ]
+    }
+
+    fn decode_text(&self, result: ClipboardData) -> Result<String> {
+        let text = if result.format == self.inner.atoms.STRING {
+            // ISO Latin-1
+            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
+            result.bytes.into_iter().map(|c| c as char).collect()
+        } else {
+            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
+        };
+        Ok(text)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn get_text_or_format(
+        &self,
+        selection: ClipboardKind,
+        fallback: Option<&str>,
+    ) -> Result<(String, Vec<u8>)> {
+        let text = match self.inner.read(&self.text_formats(), selection) {
+            Ok(data) => self.decode_text(data)?,
+            Err(Error::ContentNotAvailable) => String::new(),
+            Err(err) => return Err(err),
+        };
+        if text.is_empty() && let Some(format) = fallback {
+            return Ok((text, self.get_format(format, selection)?));
+        }
+        Ok((text, Vec::new()))
+    }
+
+    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let image_entries = ImageFormat::iter()
+            .map(|format| (self.image_format_atom(format), format))
+            .collect::<Vec<_>>();
+
+        let text_format_atoms = self.text_formats();
 
         // image formats first, as they are more specific, and read will return the first
         // format that the contents can be converted to
         let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
+        format_atoms.extend_from_slice(&text_format_atoms);
 
         let result = self.inner.read(&format_atoms, selection)?;
 
@@ -1103,14 +1136,7 @@ impl Clipboard {
             }
         }
 
-        let text = if result.format == self.inner.atoms.STRING {
-            // ISO Latin-1
-            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
-        } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
-        Ok(ClipboardItem::new_string(text))
+        self.decode_text(result).map(ClipboardItem::new_string)
     }
 
     pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
