@@ -38,6 +38,9 @@ fn layout_places_the_view_next_to_the_anchor() {
 #[test]
 fn layout2d_opens_below_right_of_the_pointer_and_flips_at_the_edges() {
     let viewport = size(1000., 800.);
+    // A submenu beside a partially visible first row can start above the viewport.
+    assert_eq!(super::panel_extent(-13., 106., 240.), (0., 106.));
+    assert_eq!(super::panel_extent(0., 1221., 240.), (0., 240.));
     let menu = size(282., 353.);
     let pointer = |x: f32, y: f32| Bounds { origin: point(x, y), size: size(2., 2.) };
     // The reference's menu for a click at (93, 151) sits at (93, 153).

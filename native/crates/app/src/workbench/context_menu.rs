@@ -702,7 +702,7 @@ fn text_width(text: &str, window: &Window) -> f32 {
 /// menu.ts: keep the panel in the current viewport, including after a window resize.
 fn panel_extent(top: f32, height: f32, viewport: f32) -> (f32, f32) {
     let visible = height.min(viewport);
-    (top.min(viewport - visible), visible)
+    (top.clamp(0., viewport - visible), visible)
 }
 
 /// The border, the bar's padding, the items and the separators.
