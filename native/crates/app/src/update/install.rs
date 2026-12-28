@@ -168,7 +168,7 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
     if let Some(args) = relaunch {
         let executable = bundle_executable(installed)?;
         #[cfg(target_os = "macos")]
-        run(&mut relaunch_command(installed, args, &std::env::current_dir()?)).with_context(|| format!("relaunching {}", installed.display()))?;
+        run(&mut relaunch_command(installed, args, Path::new("."))).with_context(|| format!("relaunching {}", installed.display()))?;
         #[cfg(not(target_os = "macos"))]
         Command::new(&executable).args(args).spawn().with_context(|| format!("relaunching {}", executable.display()))?;
         log(format!("relaunched {}", executable.display()));
@@ -189,7 +189,17 @@ fn relaunch_command(installed: &Path, args: &[String], cwd: &Path) -> Command {
     let mut command = Command::new("/usr/bin/open");
     command.args(["-n", "-a"]).arg(installed).arg("--args").args(args);
     // Relative data and extension flags use the process directory, which can differ from VSCODE_CWD.
-    command.env(RELAUNCH_CWD, cwd);
+    // macOS volume paths follow a rename without following a replacement at the old path.
+    use std::os::unix::fs::MetadataExt;
+    command.current_dir("/").env_remove(RELAUNCH_CWD);
+    if let Ok(meta) = cwd.metadata() {
+        let reference = PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()));
+        if reference.is_dir() {
+            command.env(RELAUNCH_CWD, reference);
+        } else if let Ok(path) = cwd.canonicalize() {
+            command.env(RELAUNCH_CWD, path);
+        }
+    }
     command
 }
 
