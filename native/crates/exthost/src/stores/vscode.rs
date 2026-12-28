@@ -667,7 +667,7 @@ impl Gallery {
     pub fn download(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<PathBuf> {
         let (location, code) = self.download_and_verify(extension, operation, folder, verify_signature)?;
         let required = self.store.signing().is_some_and(|signing| signing.requires(extension.private));
-        check_verification(code, required).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
+        check_verification(code, required, extension.signature.is_some()).inspect_err(|_| drop(std::fs::remove_file(&location)))?;
         Ok(location)
     }
 
@@ -733,10 +733,13 @@ impl Gallery {
 
 /// The check in `downloadExtension`: anything but `Success` refuses the install, `NotSigned` only when the store's
 /// signing capability `required` a signature.
-fn check_verification(code: Option<VerificationCode>, required: bool) -> anyhow::Result<()> {
+fn check_verification(code: Option<VerificationCode>, required: bool, has_signature: bool) -> anyhow::Result<()> {
     match code {
         None | Some(VerificationCode::Success) => Ok(()),
         Some(VerificationCode::NotSigned) if !required => Ok(()),
+        Some(VerificationCode::NotSigned) if has_signature => {
+            bail!("RSCode cannot verify this extension. The store provided a signature without the public key required for Open VSX verification.")
+        }
         Some(code) => bail!(InstallError::Signature(code.name())),
     }
 }
