@@ -2643,7 +2643,11 @@ impl Workbench {
         };
         if mouse::wants(mode, button, MouseAction::Move) && (0..instance.term.screen_lines() as i32).contains(&row) {
             if let Some(report) = mouse::report(mode, button, MouseAction::Move, column, row as usize, event.modifiers.shift, event.modifiers.alt, event.modifiers.control) {
-                instance.input(&report);
+                if button == mouse::MouseButton::None {
+                    instance.write_input(&report);
+                } else {
+                    instance.input(&report);
+                }
             }
         }
     }
