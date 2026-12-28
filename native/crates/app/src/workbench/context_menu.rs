@@ -47,6 +47,16 @@ pub(super) struct MenuLevel {
     pub(super) width: f32,
     pub(super) focused: Option<usize>,
     pub(super) parent: Option<usize>,
+    pub(super) scroll: gpui::ScrollHandle,
+}
+
+impl MenuLevel {
+    fn focus_item(&mut self, index: Option<usize>) {
+        self.focused = index;
+        if let Some(index) = index {
+            self.scroll.scroll_to_item(index);
+        }
+    }
 }
 
 /// An `Action`'s `run`: what a menu item does in place of running its command.
@@ -163,7 +173,7 @@ impl Workbench {
         self.editor_groups.title_menu_group = None;
         self.keybindings_editor.more_menu_open = false;
         self.context_menu = Some(ContextMenu {
-            levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None }],
+            levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None, scroll: Default::default() }],
             keybindings,
             submenu_timer: None,
             keyboard_navigation: false,
@@ -269,9 +279,12 @@ impl Workbench {
             _ => return,
         };
         let item_top: f32 = parent.actions[..index].iter().map(row_height).sum();
+        let height = menu_height(&parent.actions);
+        let (top, visible) = panel_extent(parent.origin.y.into(), height, window.viewport_size().height.into());
+        let offset = if visible < height { f32::from(parent.scroll.offset().y) } else { 0. };
         // The entry box: the item's row across the menu, grown by the bar's padding above and below.
         let entry = Bounds {
-            origin: point(f32::from(parent.origin.x) + 1., f32::from(parent.origin.y) + 1. + item_top),
+            origin: point(f32::from(parent.origin.x) + 1., top + 1. + item_top + offset),
             size: Size { width: parent.width - 2., height: ITEM_HEIGHT + 2. * BAR_PADDING },
         };
         let viewport = window.viewport_size();
@@ -279,7 +292,7 @@ impl Workbench {
         let origin = submenu_layout(viewport, size, entry);
         let focused = if select_first { focus_next(&actions, actions.len() - 1) } else { None };
         menu.levels.truncate(level + 1);
-        menu.levels.push(MenuLevel { actions, origin, width: size.width, focused, parent: Some(index) });
+        menu.levels.push(MenuLevel { actions, origin, width: size.width, focused, parent: Some(index), scroll: Default::default() });
         cx.notify();
     }
 
@@ -395,7 +408,7 @@ impl Workbench {
                     return true;
                 }
                 several => {
-                    open.focused = several.iter().copied().find(|index| Some(*index) > open.focused).or(several.first().copied());
+                    open.focus_item(several.iter().copied().find(|index| Some(*index) > open.focused).or(several.first().copied()));
                     return true;
                 }
             }
@@ -406,10 +419,10 @@ impl Workbench {
         let last = open.actions.len() - 1;
         let on_submenu = open.focused.is_some_and(|index| opens_beside(&open.actions[index]));
         match keystroke.key.as_str() {
-            "up" => open.focused = focus_previous(&open.actions, open.focused.unwrap_or(0)),
-            "down" => open.focused = focus_next(&open.actions, open.focused.unwrap_or(last)),
-            "home" | "pageup" => open.focused = focus_next(&open.actions, last),
-            "end" | "pagedown" => open.focused = focus_previous(&open.actions, 0),
+            "up" => open.focus_item(focus_previous(&open.actions, open.focused.unwrap_or(0))),
+            "down" => open.focus_item(focus_next(&open.actions, open.focused.unwrap_or(last))),
+            "home" | "pageup" => open.focus_item(focus_next(&open.actions, last)),
+            "end" | "pagedown" => open.focus_item(focus_previous(&open.actions, 0)),
             // A submenu's Left and Escape close it, back to its item.
             "left" | "escape" if level > 0 => {
                 menu.levels.pop();
@@ -477,9 +490,9 @@ impl Workbench {
     }
 
     /// The menu over a block that takes every mouse down outside it and hides the menu (`blockMouse`).
-    pub(super) fn context_menu_widget(&self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn context_menu_widget(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        let panels: Vec<_> = (0..menu.levels.len()).map(|level| self.context_menu_panel(menu, level, cx)).collect();
+        let panels: Vec<_> = (0..menu.levels.len()).map(|level| self.context_menu_panel(menu, level, window.viewport_size().height.into(), cx)).collect();
         let block = div()
             .id("context-view-block")
             .absolute()
@@ -510,16 +523,18 @@ impl Workbench {
         Some(div().absolute().inset_0().track_focus(&menu.focus).child(block).children(panels).into_any_element())
     }
 
-    fn context_menu_panel(&self, menu: &ContextMenu, level: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn context_menu_panel(&self, menu: &ContextMenu, level: usize, viewport: f32, cx: &mut Context<Self>) -> AnyElement {
         let open = &menu.levels[level];
         let high_contrast = self.theme.kind.is_high_contrast();
         let border = self.theme.color("menu.border").or(self.theme.color("editorWidget.border"));
         let rows: Vec<_> = open.actions.iter().enumerate().map(|(index, action)| self.context_menu_item(menu, level, index, action, cx)).collect();
+        let height = menu_height(&open.actions);
+        let (top, visible) = panel_extent(open.origin.y.into(), height, viewport);
         let panel = div()
             .id(("context-menu", level))
             .absolute()
             .left(open.origin.x)
-            .top(open.origin.y)
+            .top(px(top))
             // `min-width: 160px` holds for the content box, inside the 1px border.
             .when(!menu.reaction_picker, |panel| panel.min_w(px(MIN_WIDTH + 2.)))
             .py(px(BAR_PADDING))
@@ -539,8 +554,14 @@ impl Workbench {
                     menu.alt = event.modifiers.alt;
                     cx.notify();
                 }
-            }))
-            .children(rows);
+            }));
+        let panel = if visible < height {
+            let body = div().id("context-menu-rows").size_full().overflow_y_scroll().track_scroll(&open.scroll).children(rows);
+            let layer = self.list_scroll_layer(super::list_scroll::ListId::ContextMenu(level), cx);
+            panel.w(px(open.width)).h(px(visible)).child(div().relative().size_full().child(body).child(layer))
+        } else {
+            panel.children(rows)
+        };
         // Frosted glass menus open with a 0.97 scale animation and no fade; submenus have neither (`:not(.monaco-submenu)`).
         // GPUI has no element transforms, so frosted glass menus open without their scale animation.
         match high_contrast && level == 0 {
@@ -676,6 +697,12 @@ fn menu_width(actions: &[MenuAction], keybindings: &HashMap<String, String>, win
 fn text_width(text: &str, window: &Window) -> f32 {
     let run = TextRun { len: text.len(), font: window.text_style().font(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
     f32::from(window.text_system().shape_line(text.to_string().into(), px(FONT_SIZE), &[run], None).width)
+}
+
+/// menu.ts: keep the panel in the current viewport, including after a window resize.
+fn panel_extent(top: f32, height: f32, viewport: f32) -> (f32, f32) {
+    let visible = height.min(viewport);
+    (top.min(viewport - visible), visible)
 }
 
 /// The border, the bar's padding, the items and the separators.

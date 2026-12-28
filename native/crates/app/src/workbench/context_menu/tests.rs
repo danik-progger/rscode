@@ -226,3 +226,32 @@ fn the_rows_of_a_closed_submenu_ignore_the_pointer(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// menu.ts `DomScrollableElement` and `updateFocus`: extension commands below the window stay reachable.
+#[gpui::test]
+fn tall_menus_scroll_and_reveal_the_focused_item(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    let command = MenuAction::Command { id: "port.item".into(), title: "Item".into(), enabled: true, checked: false, alt: None };
+    let mut actions = vec![command.clone(); 100];
+    actions.push(MenuAction::Separator);
+    actions.push(MenuAction::Submenu { title: "More".into(), actions: vec![command], checked: false });
+    let scroll = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.show_context_menu_actions(actions, &Default::default(), Bounds::default(), Vec::new(), window, cx);
+        workbench.context_menu.as_ref().unwrap().levels[0].scroll.clone()
+    });
+    cx.run_until_parked();
+    assert!(scroll.max_offset().y > px(0.));
+    cx.simulate_event(gpui::ScrollEvent { position: scroll.bounds().center(), delta: gpui::ScrollDelta::Lines(point(0., -1.)), ..Default::default() });
+    cx.run_until_parked();
+    assert!(scroll.offset().y < px(0.));
+    cx.simulate_keystrokes("end");
+    assert_eq!(-scroll.offset().y, scroll.max_offset().y);
+    cx.simulate_keystrokes("right");
+    let submenu_top = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[1].origin.y);
+    assert!(submenu_top < scroll.bounds().bottom());
+    cx.simulate_keystrokes("left home");
+    assert_eq!(scroll.offset().y, px(0.));
+}

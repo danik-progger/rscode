@@ -51,6 +51,8 @@ pub enum ListId {
     CommentThread { controller: u64, thread: u64 },
     /// The marker navigation widget's message (gotoErrorWidget.ts `MessageWidget._scrollable`).
     MarkerMessage,
+    /// menu.ts keeps a separate DomScrollableElement per submenu.
+    ContextMenu(usize),
     /// The parameter hints widget's signature and docs (parameterHintsWidget.ts `DomScrollableElement`).
     ParameterHints,
     /// The quick input's list (quickInputList.ts).
@@ -160,6 +162,7 @@ impl Workbench {
             }
             ListId::Notebook(tab) => self.notebook_list_scroller(tab),
             ListId::CommentThread { controller, thread } => ListScroller::Div(self.floating_comments_scroll(controller, thread)),
+            ListId::ContextMenu(level) => ListScroller::Div(self.context_menu.as_ref().and_then(|menu| menu.levels.get(level)).map(|open| open.scroll.clone()).unwrap_or_default()),
             ListId::MarkerMessage => ListScroller::Div(self.marker_navigation.scroll.clone()),
             ListId::ParameterHints => ListScroller::Div(self.parameter_hints.body_scroll.clone()),
             ListId::QuickInput => ListScroller::List(self.quick_inputs.list.clone()),
@@ -282,7 +285,7 @@ impl Workbench {
         // keybindingsEditor.ts creates its table with `horizontalScrolling: false`.
         match list {
             // The pages and the multi diff list lay their content out to their width and scroll it only down.
-            ListId::KeybindingsTable | ListId::SettingsTree | ListId::CommentThread { .. } | ListId::ParameterHints | ListId::Page(_) | ListId::MultiDiff(_) => false,
+            ListId::KeybindingsTable | ListId::SettingsTree | ListId::CommentThread { .. } | ListId::ParameterHints | ListId::ContextMenu(_) | ListId::Page(_) | ListId::MultiDiff(_) => false,
             // multiDiffEditorFileList.ts creates its tree with `horizontalScrolling: false`.
             ListId::Scrollable("multi-diff-file-list") => false,
             ListId::EditorTabs { .. } | ListId::MarkerMessage => true,
@@ -296,6 +299,7 @@ impl Workbench {
             // multiEditorTabsControl.ts `createTabsScrollbar`: `vertical: Hidden`, `getTabsScrollbarSizing` 3 or 10.
             ListId::EditorTabs { .. } => (0., if self.setting("workbench.editor.titleScrollbarSizing") == json!("large") { 10. } else { 3. }),
             ListId::MarkerMessage => (6., 6.),
+            ListId::ContextMenu(_) => (7., 0.),
             _ => (SCROLLBAR_SIZE, if self.horizontal_scrolling(list) { SCROLLBAR_SIZE } else { 0. }),
         }
     }
@@ -311,6 +315,12 @@ impl Workbench {
     }
 
     fn list_scrolled(&mut self, list: ListId, cx: &mut Context<Self>) {
+        if let ListId::ContextMenu(level) = list
+            && let Some(menu) = self.context_menu.as_mut()
+        {
+            menu.submenu_timer = None;
+            menu.levels.truncate(level + 1);
+        }
         // Chromium's mouse move after a scroll leaves the row the content took from under the pointer; GPUI sends none.
         // A hover's own contents take no target from under it.
         if list != ListId::Scrollable(super::hover::HOVER_CONTENTS) {
@@ -361,7 +371,7 @@ impl Workbench {
             return;
         }
         let tabs = matches!(list, ListId::EditorTabs { .. });
-        let editor_widget = matches!(list, ListId::MarkerMessage | ListId::ParameterHints | ListId::Page(_) | ListId::MultiDiff(_));
+        let editor_widget = matches!(list, ListId::MarkerMessage | ListId::ParameterHints | ListId::ContextMenu(_) | ListId::Page(_) | ListId::MultiDiff(_));
         let number = |key: &str, default: f64| self.setting(key).as_f64().unwrap_or(default) as f32;
         // The ScrollableElements of the tabs, editor widgets, pages and multi diff list keep their default sensitivities
         // and scroll without animation.
@@ -500,6 +510,9 @@ impl Workbench {
             Some("visible") => (opacity, shown) = (1., true),
             Some("hidden") => (opacity, shown) = (0., false),
             _ => {}
+        }
+        if matches!(list, ListId::ContextMenu(_)) {
+            (opacity, shown) = (1., true);
         }
         let faded = |key: &str| {
             let color = self.color(key);
