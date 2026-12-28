@@ -267,7 +267,7 @@ impl Workbench {
         // `Menu.trigger`: the submenu's item keeps the focus in its menu.
         menu.levels[level].focused = Some(index);
         if menu.levels.get(level + 1).is_some_and(|open| open.parent == Some(index)) {
-            menu.levels.truncate(level + 2);
+            menu.truncate_levels(level + 2, &mut self.list_scrolls);
             let submenu = &mut menu.levels[level + 1];
             if select_first && submenu.focused.is_none() {
                 submenu.focus_item(focus_next(&submenu.actions, submenu.actions.len() - 1));
@@ -293,7 +293,7 @@ impl Workbench {
         let viewport = Size { width: f32::from(viewport.width), height: f32::from(viewport.height) };
         let origin = submenu_layout(viewport, size, entry);
         let focused = if select_first { focus_next(&actions, actions.len() - 1) } else { None };
-        menu.levels.truncate(level + 1);
+        menu.truncate_levels(level + 1, &mut self.list_scrolls);
         menu.levels.push(MenuLevel { actions, origin, width: size.width, focused, parent: Some(index), scroll: Default::default() });
         cx.notify();
     }
@@ -330,7 +330,7 @@ impl Workbench {
                     Some(index) if still => workbench.open_context_submenu(level, index, false, window, cx),
                     Some(_) => {}
                     None if menu.levels.get(level + 1).is_some_and(|open| menu.levels[level].focused != open.parent) => {
-                        menu.levels.truncate(level + 1);
+                        menu.truncate_levels(level + 1, &mut workbench.list_scrolls);
                         cx.notify();
                     }
                     None => {}
@@ -352,8 +352,8 @@ impl Workbench {
 
     /// `hideContextView`: focus goes back to where it was if the menu still has it.
     pub(super) fn hide_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.context_menu.take() else { return };
-        self.clear_menu_scrolls();
+        let Some(mut menu) = self.context_menu.take() else { return };
+        menu.truncate_levels(0, &mut self.list_scrolls);
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
         self.webview_context_menu_hidden();
@@ -428,7 +428,7 @@ impl Workbench {
             "end" | "pagedown" => open.focus_item(focus_previous(&open.actions, 0)),
             // A submenu's Left and Escape close it, back to its item.
             "left" | "escape" if level > 0 => {
-                menu.levels.pop();
+                menu.truncate_levels(level, &mut self.list_scrolls);
                 menu.submenu_timer = None;
             }
             "escape" => self.hide_context_menu(window, cx),
@@ -499,7 +499,7 @@ impl Workbench {
             // Resizing can clamp the parent scroll offset and move the submenu's anchor row.
             menu.viewport = window.viewport_size();
             menu.submenu_timer = None;
-            menu.levels.truncate(1);
+            menu.truncate_levels(1, &mut self.list_scrolls);
         }
         let menu = self.context_menu.as_ref()?;
         let panels: Vec<_> = (0..menu.levels.len()).map(|level| self.context_menu_panel(menu, level, window.viewport_size().height.into(), cx)).collect();

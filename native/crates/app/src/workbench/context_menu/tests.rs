@@ -240,6 +240,7 @@ fn tall_menus_scroll_and_reveal_the_focused_item(cx: &mut TestAppContext) {
     let command = MenuAction::Command { id: "port.item".into(), title: "Item".into(), enabled: true, checked: false, alt: None };
     let mut actions = vec![command.clone(); 100];
     actions.push(MenuAction::Separator);
+    actions.push(MenuAction::Submenu { title: "Short".into(), actions: vec![command.clone()], checked: false });
     actions.push(MenuAction::Submenu { title: "More".into(), actions: vec![command; 100], checked: false });
     let show = |cx: &mut gpui::VisualTestContext| workbench.update_in(cx, |workbench, window, cx| {
         workbench.show_context_menu_actions(actions.clone(), &Default::default(), Bounds::default(), Vec::new(), window, cx);
@@ -253,9 +254,10 @@ fn tall_menus_scroll_and_reveal_the_focused_item(cx: &mut TestAppContext) {
     assert!(scroll.offset().y < px(0.));
     cx.simulate_keystrokes("end");
     assert_eq!(-scroll.offset().y, scroll.max_offset().y);
-    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("up right");
     let submenu_top = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[1].origin.y);
     assert!(submenu_top < scroll.bounds().bottom());
+    cx.simulate_keystrokes("left end right");
     let child = workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels[1].scroll.clone());
     cx.simulate_keystrokes("end");
     assert!(child.offset().y < px(0.));
@@ -267,10 +269,17 @@ fn tall_menus_scroll_and_reveal_the_focused_item(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(parent, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(child.offset().y, px(0.));
+    let grab = point(child.bounds().right() - px(3.), child.bounds().top() + px(12.));
+    cx.simulate_mouse_down(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_resize(gpui::size(px(1024.), scroll.bounds().size.height + px(100.)));
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels.len()), 1);
-    cx.simulate_keystrokes("home");
+    cx.simulate_mouse_up(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_keystrokes("end right");
+    let child = workbench.read_with(cx, |w, _| w.context_menu.as_ref().unwrap().levels[1].scroll.clone());
+    cx.simulate_mouse_move(child.bounds().center(), None, gpui::Modifiers::none());
+    assert_eq!(child.offset().y, px(0.));
+    cx.simulate_keystrokes("left home");
     assert_eq!(scroll.offset().y, px(0.));
 
     let slider = point(scroll.bounds().right() - px(3.), scroll.bounds().top() + px(12.));

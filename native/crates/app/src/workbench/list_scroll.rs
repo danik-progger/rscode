@@ -148,6 +148,15 @@ pub struct ListScrolls {
     handles: RefCell<HashMap<&'static str, ScrollHandle>>,
 }
 
+impl super::context_menu::ContextMenu {
+    pub(super) fn truncate_levels(&mut self, keep: usize, scrolls: &mut ListScrolls) {
+        for level in keep..self.levels.len() {
+            scrolls.lists.remove(&ListId::ContextMenu(level));
+        }
+        self.levels.truncate(keep);
+    }
+}
+
 impl Workbench {
     pub(super) fn list_scroller(&self, list: ListId) -> ListScroller {
         match list {
@@ -277,10 +286,6 @@ impl Workbench {
         }
     }
 
-    pub(super) fn clear_menu_scrolls(&mut self) {
-        self.list_scrolls.lists.retain(|list, _| !matches!(list, ListId::ContextMenu(_)));
-    }
-
     fn list_scroll(&mut self, list: ListId) -> &mut ListScroll {
         self.list_scrolls.lists.entry(list).or_default()
     }
@@ -323,7 +328,7 @@ impl Workbench {
             && let Some(menu) = self.context_menu.as_mut()
         {
             menu.submenu_timer = None;
-            menu.levels.truncate(level + 1);
+            menu.truncate_levels(level + 1, &mut self.list_scrolls);
         }
         // Chromium's mouse move after a scroll leaves the row the content took from under the pointer; GPUI sends none.
         // A hover's own contents take no target from under it.
