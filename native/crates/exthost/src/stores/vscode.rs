@@ -123,6 +123,7 @@ pub enum InstallError {
     Platform(String, &'static str),
     NoRelease(String),
     Incompatible(String, String),
+    MissingGalleryKey,
     Signature(&'static str),
 }
 
@@ -137,6 +138,7 @@ impl std::fmt::Display for InstallError {
             Self::Platform(id, platform) => write!(f, "The '{id}' extension is not available in {} for the {platform} platform.", crate::product_name()),
             Self::NoRelease(name) => write!(f, "Can't install release version of '{name}' extension because it has no release version."),
             Self::Incompatible(id, version) => write!(f, "Can't install '{id}' extension because it is not compatible with the current version of {} (version {version}).", crate::product_name()),
+            Self::MissingGalleryKey => f.write_str("RSCode cannot verify this extension. The store provided a signature without the public key required for Open VSX verification."),
             Self::Signature(code) => write!(f, "Signature verification failed with '{code}' error."),
         }
     }
@@ -737,9 +739,7 @@ fn check_verification(code: Option<VerificationCode>, required: bool, has_signat
     match code {
         None | Some(VerificationCode::Success) => Ok(()),
         Some(VerificationCode::NotSigned) if !required => Ok(()),
-        Some(VerificationCode::NotSigned) if has_signature => {
-            bail!("RSCode cannot verify this extension. The store provided a signature without the public key required for Open VSX verification.")
-        }
+        Some(VerificationCode::NotSigned) if has_signature => bail!(InstallError::MissingGalleryKey),
         Some(code) => bail!(InstallError::Signature(code.name())),
     }
 }
