@@ -168,7 +168,7 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
     if let Some(args) = relaunch {
         let executable = bundle_executable(installed)?;
         #[cfg(target_os = "macos")]
-        run(&mut relaunch_command(installed, args)).with_context(|| format!("relaunching {}", installed.display()))?;
+        run(&mut relaunch_command(installed, args, &std::env::current_dir()?)).with_context(|| format!("relaunching {}", installed.display()))?;
         #[cfg(not(target_os = "macos"))]
         Command::new(&executable).args(args).spawn().with_context(|| format!("relaunching {}", executable.display()))?;
         log(format!("relaunched {}", executable.display()));
@@ -179,18 +179,17 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
     swapped
 }
 
+#[cfg(target_os = "macos")]
+pub const RELAUNCH_CWD: &str = "RSCODE_UPDATE_CWD";
+
 /// Let LaunchServices start the installed bundle so terminal children do not inherit the old
 /// application's identity from the update helper (rscode#1478).
 #[cfg(target_os = "macos")]
-fn relaunch_command(installed: &Path, args: &[String]) -> Command {
+fn relaunch_command(installed: &Path, args: &[String], cwd: &Path) -> Command {
     let mut command = Command::new("/usr/bin/open");
     command.args(["-n", "-a"]).arg(installed).arg("--args").args(args);
-    // LaunchServices starts the app in /, including when the original arguments used relative paths.
-    if std::env::var_os("VSCODE_CWD").is_none()
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        command.env("VSCODE_CWD", cwd);
-    }
+    // Relative data and extension flags use the process directory, which can differ from VSCODE_CWD.
+    command.env(RELAUNCH_CWD, cwd);
     command
 }
 

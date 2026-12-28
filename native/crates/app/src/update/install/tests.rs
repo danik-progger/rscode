@@ -198,7 +198,8 @@ fn the_packaged_builds_verify_as_the_update_check_expects() {
 #[test]
 fn the_update_relaunches_through_launch_services() {
     let app = Path::new("/Applications/RSCode Insiders.app");
-    let command = relaunch_command(app, &["--user-data-dir".into(), "/tmp/test profile".into(), "--args".into()]);
+    let command = relaunch_command(app, &["--user-data-dir".into(), "test profile".into(), "--args".into()], Path::new("/tmp/start here"));
+    assert!(command.get_envs().any(|(key, value)| key == RELAUNCH_CWD && value == Some(std::ffi::OsStr::new("/tmp/start here"))));
     assert_eq!(command.get_program(), "/usr/bin/open");
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["-n", "-a", "/Applications/RSCode Insiders.app", "--args", "--user-data-dir", "/tmp/test profile", "--args"]);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["-n", "-a", "/Applications/RSCode Insiders.app", "--args", "--user-data-dir", "test profile", "--args"]);
 }
