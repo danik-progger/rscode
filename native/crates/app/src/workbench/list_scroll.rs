@@ -277,6 +277,10 @@ impl Workbench {
         }
     }
 
+    pub(super) fn clear_menu_scrolls(&mut self) {
+        self.list_scrolls.lists.retain(|list, _| !matches!(list, ListId::ContextMenu(_)));
+    }
+
     fn list_scroll(&mut self, list: ListId) -> &mut ListScroll {
         self.list_scrolls.lists.entry(list).or_default()
     }

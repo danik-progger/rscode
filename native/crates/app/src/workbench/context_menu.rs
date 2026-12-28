@@ -63,6 +63,7 @@ impl MenuLevel {
 pub(super) type ItemRun = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
 pub struct ContextMenu {
+    viewport: Size<Pixels>,
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
     /// Each command's keybinding label, looked up when the menu showed.
@@ -173,6 +174,7 @@ impl Workbench {
         self.editor_groups.title_menu_group = None;
         self.keybindings_editor.more_menu_open = false;
         self.context_menu = Some(ContextMenu {
+            viewport,
             levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None, scroll: Default::default() }],
             keybindings,
             submenu_timer: None,
@@ -268,7 +270,7 @@ impl Workbench {
             menu.levels.truncate(level + 2);
             let submenu = &mut menu.levels[level + 1];
             if select_first && submenu.focused.is_none() {
-                submenu.focused = focus_next(&submenu.actions, submenu.actions.len() - 1);
+                submenu.focus_item(focus_next(&submenu.actions, submenu.actions.len() - 1));
             }
             cx.notify();
             return;
@@ -351,6 +353,7 @@ impl Workbench {
     /// `hideContextView`: focus goes back to where it was if the menu still has it.
     pub(super) fn hide_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.take() else { return };
+        self.clear_menu_scrolls();
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
         self.webview_context_menu_hidden();
@@ -490,7 +493,14 @@ impl Workbench {
     }
 
     /// The menu over a block that takes every mouse down outside it and hides the menu (`blockMouse`).
-    pub(super) fn context_menu_widget(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn context_menu_widget(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_mut()?;
+        if menu.viewport != window.viewport_size() {
+            // Resizing can clamp the parent scroll offset and move the submenu's anchor row.
+            menu.viewport = window.viewport_size();
+            menu.submenu_timer = None;
+            menu.levels.truncate(1);
+        }
         let menu = self.context_menu.as_ref()?;
         let panels: Vec<_> = (0..menu.levels.len()).map(|level| self.context_menu_panel(menu, level, window.viewport_size().height.into(), cx)).collect();
         let block = div()
