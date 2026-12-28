@@ -2135,24 +2135,46 @@ impl Workbench {
 
     /// An X11 owner (including GTK in this process) may need our event loop to answer.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn await_terminal_paste(&self, id: u32, read: gpui::Task<(String, Vec<u8>)>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(super) fn await_terminal_paste(&mut self, id: u32, read: gpui::Task<(String, Vec<u8>)>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let Some(instance) = self.terminal_view.instance_mut(id) else { return Outcome::done() };
+        let launched = instance.launched;
+        // Reads can finish out of order. Each paste owns the input typed before the next paste.
+        let (next, turn) = oneshot::channel();
+        let first = instance.pending_pastes.is_empty();
+        instance.pending_pastes.push_back((Some(next), Vec::new()));
         let focus = window.focused(cx);
+        let moved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let blurred = moved.clone();
+        let blur = focus.as_ref().map(|handle| cx.on_blur(handle, window, move |_, _, _| blurred.set(true)));
+        let inactive = moved.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                inactive.set(true);
+            }
+        });
         let (done, pending) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
+            if !first && turn.await.is_err() {
+                let _ = done.send(Ok(Value::Null));
+                return;
+            }
             let (mut text, files) = read.await;
             if text.is_empty() && let Some(path) = crate::clipboard::first_file_in(&files) {
                 text = path.to_string_lossy().into_owned();
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| {
-                if workbench.terminal_view.active_instance_id() != Some(id) || window.focused(cx) != focus {
+                drop((blur, activation));
+                if moved.get() || !window.is_window_active() || window.focused(cx) != focus
+                    || workbench.terminal_view.active_instance_id() != Some(id)
+                    || workbench.terminal_view.instance(id).is_none_or(|term| term.launched != launched)
+                {
+                    return Outcome::done();
+                }
+                if text.is_empty() {
                     return Outcome::done();
                 }
                 if middle_selection {
-                    if text.is_empty() {
-                        workbench.sync_terminals_to_host();
-                    } else {
-                        workbench.deliver_paste(id, &text, window, cx);
-                    }
+                    workbench.deliver_paste(id, &text, window, cx);
                     return Outcome::done();
                 }
                 workbench.paste_into_terminal(id, text, window, cx)
@@ -2160,8 +2182,20 @@ impl Workbench {
             let result = match outcome {
                 Ok(Outcome::Ready(result)) => result,
                 Ok(Outcome::Pending(answer)) => answer.await.unwrap_or(Ok(Value::Null)),
-                Err(_) => return,
+                Err(_) => Ok(Value::Null),
             };
+            let _ = workbench.update(cx, |workbench, cx| {
+                let Some(term) = workbench.terminal_view.instance_mut(id).filter(|term| term.launched == launched) else { return };
+                if let Some((_, queued)) = term.pending_pastes.pop_front() {
+                    for input in queued {
+                        term.input_now(&input);
+                    }
+                }
+                if let Some(next) = term.pending_pastes.front_mut().and_then(|(next, _)| next.take()) {
+                    let _ = next.send(());
+                }
+                cx.notify();
+            });
             let _ = done.send(result);
         })
         .detach();
@@ -2628,6 +2662,8 @@ impl Workbench {
                 drop(self.paste_clipboard_into_terminal(id, window, cx));
                 return;
             }
+            #[cfg(target_os = "linux")]
+            self.sync_terminals_to_host();
             #[cfg(target_os = "linux")]
             if let Some(read) = cx.read_selection_async(true, None) {
                 drop(self.await_terminal_paste(id, read, true, window, cx));

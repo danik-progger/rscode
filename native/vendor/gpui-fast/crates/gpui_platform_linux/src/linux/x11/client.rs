@@ -1936,14 +1936,16 @@ impl X11Client {
     ) -> gpui::Task<(String, Vec<u8>)> {
         let clipboard = self.0.borrow().clipboard.clone();
         let executor = self.with_common(|c| c.foreground_executor.background_executor());
+        let selection = if primary {
+            clipboard::ClipboardKind::Primary
+        } else {
+            clipboard::ClipboardKind::Clipboard
+        };
+        let generation = clipboard.generation(selection);
         executor.spawn(async move {
-            let selection = if primary {
-                clipboard::ClipboardKind::Primary
-            } else {
-                clipboard::ClipboardKind::Clipboard
-            };
             clipboard
-                .get_text_or_format(selection, fallback)
+                .get_text_or_format(selection, fallback, generation)
+                .await
                 .context("X11: Failed to read selection")
                 .log_with_level(log::Level::Debug)
                 .unwrap_or_default()

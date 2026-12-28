@@ -112,7 +112,9 @@ pub struct TerminalInstance {
     /// `terminal.integrated.autoReplies` as last read, and its responders.
     auto_reply_setting: serde_json::Value,
     auto_responders: Vec<auto_replies::AutoResponder>,
-    launched: Instant,
+    pub(crate) launched: Instant,
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) pending_pastes: std::collections::VecDeque<(Option<futures::channel::oneshot::Sender<()>>, Vec<String>)>,
     /// `ProcessState.KilledByUser`: the kill command ended the process.
     pub killed_by_user: bool,
     pub shell_integration: ShellIntegration,
@@ -245,6 +247,8 @@ impl TerminalInstance {
             auto_reply_setting: serde_json::Value::Null,
             auto_responders: Vec::new(),
             launched: Instant::now(),
+            #[cfg(any(target_os = "linux", test))]
+            pending_pastes: Default::default(),
             killed_by_user: false,
             shell_integration: ShellIntegration::new(nonce),
             utf8_tail: Vec::new(),
@@ -326,6 +330,8 @@ impl TerminalInstance {
         self.pid = None;
         self.killed_by_user = false;
         self.launched = Instant::now();
+        #[cfg(any(target_os = "linux", test))]
+        self.pending_pastes.clear();
         let previous = std::mem::take(&mut self.launch);
         self.launch = ShellLaunchConfig { name: previous.name, icon: previous.icon, color: previous.color, nonce: previous.nonce, ..launch };
         // terminalInstance.ts sets `initialText` on a reused terminal so terminalProcess.ts passes `conptyInheritCursor`.
@@ -605,6 +611,15 @@ impl TerminalInstance {
 
     /// `sendText` and typed input: the terminal follows the input (xterm.js `scrollOnUserInput`).
     pub fn input(&mut self, data: &str) {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some((_, queued)) = self.pending_pastes.back_mut() {
+            queued.push(data.to_owned());
+            return;
+        }
+        self.input_now(data);
+    }
+
+    pub(crate) fn input_now(&mut self, data: &str) {
         self.cursor_initialized = true;
         self.current_mark = marks::CurrentMark::Bottom;
         if self.recording.is_some() {
@@ -662,7 +677,7 @@ impl TerminalInstance {
     /// ignoreBracketedPasteMode !== true`).
     pub fn paste(&mut self, text: &str, ignore_bracketed_paste_mode: bool) {
         let data = paste_data(text, self.term.mode().contains(TermMode::BRACKETED_PASTE) && !ignore_bracketed_paste_mode);
-        self.input(&data);
+        self.input_now(&data);
     }
 
     /// Answers the OSC 52 queries with the clipboard's text.

@@ -367,10 +367,43 @@ fn terminal_focused(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTe
     workbench.update_in(cx, |workbench, window, _| workbench.terminal_view.focus.is_focused(window))
 }
 
+#[gpui::test]
+fn delayed_terminal_pastes_keep_input_order_and_stop_on_deactivation(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = paste_workbench(cx, "ordered-paste", "");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let id = workbench.read_with(cx, |w, _| w.active_terminal_editor().unwrap());
+    let paste = |cx: &mut gpui::VisualTestContext| {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let read = cx.spawn(move |_| async move { receiver.await.unwrap() });
+        workbench.update_in(cx, |w, window, cx| drop(w.await_terminal_paste(id, read, false, window, cx)));
+        sender
+    };
+    let first = paste(cx);
+    cx.simulate_keystrokes("x");
+    let second = paste(cx);
+    cx.simulate_keystrokes("enter");
+    second.send(("second".into(), Vec::new())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(pasted(), "");
+    first.send(("first".into(), Vec::new())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(pasted(), "firstxsecond\r");
+    let last = paste(cx);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    last.send(("stale".into(), Vec::new())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(pasted(), "");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// X11 can deliver the selection after the command returns or after the user moves focus.
 #[gpui::test]
 fn delayed_terminal_paste_checks_the_text_and_focus(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = paste_workbench(cx, "delayed-paste", "");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let id = workbench.read_with(cx, |w, _| w.active_terminal_editor().unwrap());
     for move_focus in [false, true] {
         let (sender, receiver) = futures::channel::oneshot::channel();

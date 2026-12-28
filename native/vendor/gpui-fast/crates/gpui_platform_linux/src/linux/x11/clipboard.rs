@@ -187,6 +187,9 @@ impl XContext {
 
 #[derive(Default)]
 struct Selection {
+    generation: std::sync::atomic::AtomicUsize,
+    #[cfg(target_os = "linux")]
+    reads: futures::lock::Mutex<()>,
     data: RwLock<Option<Vec<ClipboardData>>>,
     /// Mutex around nothing to use with the below condvar.
     mutex: Mutex<()>,
@@ -257,6 +260,7 @@ impl Inner {
         // Just setting the data, and the `serve_requests` will take care of the rest.
         let selection = self.selection_of(selection);
         let mut data_guard = selection.data.write();
+        selection.generation.fetch_add(1, Ordering::Release);
         *data_guard = Some(data);
 
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
@@ -1088,20 +1092,40 @@ impl Clipboard {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn get_text_or_format(
+    pub(super) fn generation(&self, selection: ClipboardKind) -> usize {
+        self.inner.selection_of(selection).generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn get_text_or_format(
         &self,
         selection: ClipboardKind,
         fallback: Option<&str>,
+        generation: usize,
     ) -> Result<(String, Vec<u8>)> {
+        // Only one worker per selection may block on an unresponsive X11 owner.
+        let _read = self.inner.selection_of(selection).reads.lock().await;
+        if self.generation(selection) != generation {
+            return Err(Error::ContentNotAvailable);
+        }
         let text = match self.inner.read(&self.text_formats(), selection) {
-            Ok(data) => self.decode_text(data)?,
+            Ok(data) => self.decode_text(data).unwrap_or_else(|err| {
+                log::debug!("Cannot decode clipboard text, trying fallback: {err}");
+                String::new()
+            }),
             Err(Error::ContentNotAvailable) => String::new(),
             Err(err) => return Err(err),
         };
-        if text.is_empty() && let Some(format) = fallback {
-            return Ok((text, self.get_format(format, selection)?));
+        let files = if text.is_empty() && let Some(format) = fallback {
+            self.get_format(format, selection)?
+        } else {
+            Vec::new()
+        };
+        // A local copy can replace the offer between text and file reads.
+        if self.generation(selection) != generation {
+            return Err(Error::ContentNotAvailable);
         }
-        Ok((text, Vec::new()))
+        Ok((text, files))
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
