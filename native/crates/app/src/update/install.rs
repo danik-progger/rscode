@@ -167,6 +167,9 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
     }
     if let Some(args) = relaunch {
         let executable = bundle_executable(installed)?;
+        #[cfg(target_os = "macos")]
+        run(&mut relaunch_command(installed, args)).with_context(|| format!("relaunching {}", installed.display()))?;
+        #[cfg(not(target_os = "macos"))]
         Command::new(&executable).args(args).spawn().with_context(|| format!("relaunching {}", executable.display()))?;
         log(format!("relaunched {}", executable.display()));
     }
@@ -174,6 +177,21 @@ pub fn apply_update(args: &[String]) -> anyhow::Result<()> {
         std::fs::remove_dir_all(&aside)?;
     }
     swapped
+}
+
+/// Let LaunchServices start the installed bundle so terminal children do not inherit the old
+/// application's identity from the update helper (rscode#1478).
+#[cfg(target_os = "macos")]
+fn relaunch_command(installed: &Path, args: &[String]) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.args(["-n", "-a"]).arg(installed).arg("--args").args(args);
+    // LaunchServices starts the app in /, including when the original arguments used relative paths.
+    if std::env::var_os("VSCODE_CWD").is_none()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        command.env("VSCODE_CWD", cwd);
+    }
+    command
 }
 
 /// updateService.win32.ts `doQuitAndInstall` without background updates: Restart to Update runs the downloaded user

@@ -193,3 +193,12 @@ fn the_packaged_builds_verify_as_the_update_check_expects() {
     assert_eq!(version(&installed), "1.148.0");
     assert!(!dir.join("Applications/.RSCode.app.old").exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_update_relaunches_through_launch_services() {
+    let app = Path::new("/Applications/RSCode Insiders.app");
+    let command = relaunch_command(app, &["--user-data-dir".into(), "/tmp/test profile".into(), "--args".into()]);
+    assert_eq!(command.get_program(), "/usr/bin/open");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["-n", "-a", "/Applications/RSCode Insiders.app", "--args", "--user-data-dir", "/tmp/test profile", "--args"]);
+}
