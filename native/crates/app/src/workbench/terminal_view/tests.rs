@@ -210,6 +210,7 @@ fn osc99_pending_notifications_do_not_follow_a_reused_terminal(cx: &mut gpui::Te
 #[gpui::test]
 fn mouse_motion_preserves_terminal_selection_for_copy(cx: &mut gpui::TestAppContext) {
     let (workbench, cx) = workbench_with_terminals(0, cx);
+    cx.update(|window, _| window.activate_window());
     let reports = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let id = workbench.update_in(cx, |w, window, cx| {
         let id = w.add_terminal(crate::terminal::ShellLaunchConfig { extension_pty: true, ..Default::default() }, None, window, cx);
@@ -220,21 +221,22 @@ fn mouse_motion_preserves_terminal_selection_for_copy(cx: &mut gpui::TestAppCont
         id
     });
     cx.run_until_parked();
-    workbench.update_in(cx, |w, window, cx| {
-        let bounds = w.terminal_view.pane_bounds[&id];
+    let position = workbench.update(cx, |w, _| {
         let term = w.terminal_view.instance_mut(id).unwrap();
         term.start_selection(ghostty_vt::SelectionType::Simple, 0, 0, ghostty_vt::Side::Left);
         term.extend_selection(0, 3, ghostty_vt::Side::Right);
-        reports.borrow_mut().clear();
-        let event = gpui::MouseMoveEvent { position: bounds.center(), pressed_button: None, modifiers: gpui::Modifiers::none() };
-        w.terminal_mouse_move(id, &event, window, cx);
-        assert!(reports.borrow().starts_with("\x1b[<35;"));
+        w.terminal_view.pane_bounds[&id].center()
+    });
+    reports.borrow_mut().clear();
+    cx.simulate_event(gpui::MouseMoveEvent { position, pressed_button: None, modifiers: gpui::Modifiers::none() });
+    assert!(reports.borrow().starts_with("\x1b[<35;"));
+    workbench.update_in(cx, |w, window, cx| {
         w.execute_command("workbench.action.terminal.copySelection", Vec::new(), window, cx);
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("echo"));
-        let term = w.terminal_view.instance_mut(id).unwrap();
-        term.input("a");
-        assert!(!term.term.has_selection());
     });
+    cx.simulate_keystrokes("a");
+    assert!(reports.borrow().contains('a'), "{:?}", reports.borrow());
+    assert!(!workbench.read_with(cx, |w, _| w.terminal_view.instance(id).unwrap().term.has_selection()));
 }
 
 /// xterm.js SelectionService: in mouse mode Shift starts a fresh local selection on Windows and Linux.
