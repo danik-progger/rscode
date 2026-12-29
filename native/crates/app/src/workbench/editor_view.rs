@@ -2416,7 +2416,9 @@ impl Workbench {
         let edit_setting_line = settings_file.then(|| self.edit_setting_line(editor)).flatten();
         let fold_control_color = self.color("editorGutter.foldingControlForeground");
         let fold_background = self.color("editor.foldBackground");
-        let coverage = self.coverage_lines(&editor.document().uri(), editor.document().lines.len(), cx);
+        let uri = Rc::new(editor.document().uri());
+        let uri_string = Rc::new(editor.document().uri_string());
+        let coverage = self.coverage_lines(&uri, editor.document().lines.len(), cx);
         let fold_placeholder = self.color("editor.foldPlaceholderForeground");
         let rounded_selection = self.editor_option(editor, &ROUNDED_SELECTION);
         let rulers = self.ruler_columns(editor, char_width);
@@ -2456,6 +2458,7 @@ impl Workbench {
         let word_highlights: Vec<_> = visible_model_lines.filter(|_| !stacked || focused).map_or_else(Vec::new, |(start, end)| {
             editor.highlights.iter().filter(|(line, _)| (start..=end).contains(line)).collect()
         });
+        let has_markers = !editor.text_model().markers.is_empty();
         let drawn = range
             .map(|view_line| {
                 let segment = editor.segment(view_line);
@@ -2475,17 +2478,27 @@ impl Workbench {
                     .when_some(coverage.get(&index).and_then(|line| self.coverage_gutter(*line)), |number, gutter| number.relative().child(gutter))
                     .on_mouse_move(cx.listener(move |workbench, _: &MouseMoveEvent, _, _| workbench.testing.coverage.line_numbers_target = Some(model_id)))
                     .children(line_number_label(metrics.line_numbers, index, primary_line, editor.document().lines.len()).filter(|_| segment.first));
-                let mut current_line = div().absolute().inset_0();
-                if line_highlight && all_empty && (0..selections.len()).any(|cursor_index| editor.head_view_line(cursor_index) == view_line) {
+                let current_line = (line_highlight && all_empty && (0..selections.len()).any(|cursor_index| editor.head_view_line(cursor_index) == view_line)).then(|| {
+                    let mut current_line = div().absolute().inset_0();
                     if let Some(background) = colors.line_background {
                         current_line = current_line.bg(background);
                     }
                     if let Some(border) = colors.line_border {
                         current_line = current_line.border(px(line_border_width)).border_color(border);
                     }
-                }
-                // The text scrolls left under the fixed margin and current line border.
-                let mut content = div().absolute().top_0().bottom_0().right_0().left(px(-scroll_left - shift));
+                    current_line
+                });
+                // A stationary, unclipped row needs no separate scrolling layer.
+                let clip = self.wrapped_segment_bounds(segment, scroll_left, char_width);
+                let frame = self.stack_frame_line(editor, index);
+                let viewport = div().relative().flex_1().h_full().overflow_hidden().text_color(colors.text).children(frame).children(current_line);
+                let mut outer = None;
+                let mut content = if clip.is_none() && scroll_left == 0. && shift == 0. {
+                    viewport
+                } else {
+                    outer = Some(viewport);
+                    div().absolute().top_0().bottom_0().right_0().left(px(-scroll_left - shift))
+                };
                 // selections.ts: inner corner pieces of every selection go before the rest (issue #77777).
                 let mut inner_corners = Vec::new();
                 let mut pieces = Vec::new();
@@ -2543,7 +2556,6 @@ impl Workbench {
                 content = content.children(inner_corners).children(pieces);
                 // view.ts: the rulers are over the selection and the current line, under the text. The ones a wrapped line
                 // clips away are drawn beside its text.
-                let clip = self.wrapped_segment_bounds(segment, scroll_left, char_width);
                 let ruler = |index: usize, left: f32, part: &'static str| ruler_line(left, rulers[index].1).debug_selector(move || format!("ruler-{model_id}-{index}-{part}-{view_line}"));
                 let (in_text, beside_text): (Vec<usize>, Vec<usize>) = (0..rulers.len()).partition(|&index| {
                     let x = rulers[index].0 - scroll_left;
@@ -2603,7 +2615,9 @@ impl Workbench {
                 content = content.children(find_whole_lines);
                 content = content.children(self.diff_line_decorations(editor, index, char_width, scroll_left));
                 content = content.children(self.merge_line_decorations(editor, index, char_width, scroll_left));
-                content = content.children(self.text_decoration_boxes(editor, &decorations, index, scroll_left, &layout, char_width));
+                if !decorations.is_empty() {
+                    content = content.children(self.text_decoration_boxes(editor, &decorations, index, scroll_left, &layout, char_width));
+                }
                 content = content.children(self.coverage_inline_boxes(editor, index, &layout, char_width));
                 content = content.children(self.search_editor_line_decorations(editor, index, char_width));
                 // anchorSelect.css: `.selection-anchor` is a 2px #007ACC bar in every theme, under the word highlights.
@@ -2665,7 +2679,9 @@ impl Workbench {
                 }
                 content = content.children(self.unicode_highlight_boxes(editor, index, unicode.as_ref(), char_width));
                 content = content.children(self.keybinding_mark_boxes(editor, index, |column| layout.x(column) * char_width));
-                content = content.children(self.marker_line_decorations(editor, index, char_width, &layout));
+                if has_markers {
+                    content = content.children(self.marker_line_decorations(editor, index, char_width, &layout));
+                }
                 content = content.children(find_matches);
                 content = content.children(self.linked_editing_empty_boxes(editor, index, |column| layout.x(column) * char_width));
                 content = content.children(self.comment_range_highlights(editor, index, char_width, window));
@@ -2701,22 +2717,22 @@ impl Workbench {
                     highlights = crate::syntax::overlay_colors(highlights, &colored);
                 }
                 let highlights = super::semantic_tokens::overlay_semantic_styles(highlights, &self.semantic_token_styles(editor, index, tab_size));
-                let highlights = gpui::combine_highlights(highlights, self.link_styles(editor, index, tab_size));
-                let highlights = gpui::combine_highlights(highlights, self.linked_editing_styles(editor, index, tab_size));
-                let highlights = text_decorations::overlay_text_decoration_styles(highlights.collect(), &self.text_decoration_styles(editor, &decorations, index, tab_size));
-                let runs = gpui::combine_highlights(highlights, find_colors);
-                let runs = gpui::combine_highlights(runs, self.search_editor_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.code_action_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.marker_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.definition_link_styles(editor, index, tab_size));
+                let highlights = overlay_line_styles(highlights, self.link_styles(editor, index, tab_size));
+                let highlights = overlay_line_styles(highlights, self.linked_editing_styles(editor, index, tab_size));
+                let highlights = text_decorations::overlay_text_decoration_styles(highlights, &self.text_decoration_styles(editor, &decorations, index, tab_size));
+                let runs = overlay_line_styles(highlights, find_colors);
+                let runs = overlay_line_styles(runs, self.search_editor_text_styles(editor, index, tab_size));
+                let runs = overlay_line_styles(runs, self.code_action_text_styles(editor, index, tab_size));
+                let runs = if has_markers { overlay_line_styles(runs, self.marker_text_styles(editor, index, tab_size)) } else { runs };
+                let runs = overlay_line_styles(runs, self.definition_link_styles(editor, index, tab_size));
                 let mut show_more = None;
                 match line_overflow(text, self.stop_rendering_line_after) {
-                    None => content = content.children(injected_text_view::line_text_pieces(runs.collect(), text, &layout, tab_size, char_width)),
+                    None => content = content.children(injected_text_view::line_text_pieces(runs, text, &layout, tab_size, char_width)),
                     Some((limit, byte, label)) => {
                         // viewLineRenderer.ts: the first `stopRenderingLineAfter` chars, then the .mtkoverflow "Show more" span.
                         let rendered = expand_tabs(&text[..byte], tab_size);
                         let len = rendered.len();
-                        let runs: Vec<_> = runs.filter(|(range, _)| range.start < len).map(|(range, style)| (range.start..range.end.min(len), style)).collect();
+                        let runs: Vec<_> = runs.into_iter().filter(|(range, _)| range.start < len).map(|(range, style)| (range.start..range.end.min(len), style)).collect();
                         content = content.child(div().absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(rendered).with_highlights(runs)));
                         let foreground = self.theme.color("button.foreground").unwrap_or(colors.text);
                         let span = div()
@@ -2800,15 +2816,10 @@ impl Workbench {
                     let x = layout_x_at(workbench, x);
                     workbench.editors.active().map_or(x, |editor| editor.line_layout(index).mouse_visible(x))
                 };
-                let content = div()
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .overflow_hidden()
-                    .text_color(colors.text)
-                    .children(self.stack_frame_line(editor, index))
-                    .child(current_line)
-                    .child(self.wrapped_segment_clip(content, clip, shift, scroll_left))
+                let content = match outer {
+                    Some(viewport) => viewport.child(self.wrapped_segment_clip(content, clip, shift, scroll_left)),
+                    None => content,
+                }
                     .children(self.word_wrap_indicator(editor, segment, scroll_left, char_width))
                     .children(rulers_beside)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
@@ -2928,7 +2939,7 @@ impl Workbench {
                             .relative()
                             .flex_none()
                             .on_mouse_move(cx.listener(|workbench, _: &MouseMoveEvent, _, _| workbench.debug_hover_glyph_margin_moved()))
-                            .child(self.breakpoint_glyph_margin(editor, index, metrics.glyph_margin_width(), metrics.line_height, cx))
+                            .child(self.breakpoint_glyph_margin(editor, uri.clone(), uri_string.clone(), index, metrics, cx))
                             .children(self.lightbulb_glyph(editor, index, metrics.line_height, cx).map(|lightbulb| lightbulb.absolute().top_0().left_0()))
                             .children(self.edit_setting_glyph(editor, index, metrics.glyph_margin_width(), metrics.line_height, edit_setting_line, cx)),
                     )
@@ -3785,6 +3796,15 @@ fn cursor_shape(style: &str, x: f32, line_height: f32, char_under: impl FnOnce()
     CursorShape { left: x, top, width, height, under: (style == "block").then_some(under), outline: style == "block-outline" }
 }
 
+/// viewLineRenderer.ts skips inline decorations when there are none. GPUI otherwise sorts
+/// and rebuilds the line even for an empty overlay. Keep its normalization for overlapping runs.
+fn overlay_line_styles(base: Vec<(Range<usize>, gpui::HighlightStyle)>, overlay: Vec<(Range<usize>, gpui::HighlightStyle)>) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+    if overlay.is_empty() && base.iter().all(|(range, _)| !range.is_empty()) && base.is_sorted_by(|a, b| a.0.end <= b.0.start) {
+        return base;
+    }
+    gpui::combine_highlights(base, overlay).collect()
+}
+
 /// rulers.css `.view-ruler`: a 1px line at the left of its column.
 fn ruler_line(x: f32, color: Rgba) -> Div {
     div().absolute().top_0().bottom_0().left(px(x)).w(px(1.)).bg(color)
@@ -3822,7 +3842,7 @@ fn line_number_label(render: LineNumbers, line: usize, cursor_line: usize, line_
 
 impl EditorMetrics {
     /// One glyph lane as wide as a line is high (editorOptions.ts layout), none with `glyphMargin: false`.
-    fn glyph_margin_width(&self) -> f32 {
+    pub(super) fn glyph_margin_width(&self) -> f32 {
         if self.glyph_margin { self.line_height } else { 0. }
     }
 
@@ -4271,6 +4291,20 @@ mod tests {
     use crate::theme::load_theme;
     use crate::workbench::Workbench;
     use Corner::{Extern, Flat, Intern};
+
+    #[test]
+    fn empty_overlays_reuse_only_ordered_disjoint_line_styles() {
+        let style = gpui::HighlightStyle { font_weight: Some(gpui::FontWeight::BOLD), ..Default::default() };
+        let base = vec![(0..2, style), (2..5, style)];
+        let buffer = base.as_ptr();
+        let reused = super::overlay_line_styles(base, vec![]);
+        assert_eq!(reused.as_ptr(), buffer);
+        let overlay = vec![(1..4, gpui::HighlightStyle { font_style: Some(gpui::FontStyle::Italic), ..Default::default() })];
+        for (base, extra) in [(reused, overlay), (vec![(2..5, style), (0..3, style), (5..5, style)], vec![])] {
+            let expected: Vec<_> = gpui::combine_highlights(base.clone(), extra.clone()).collect();
+            assert_eq!(super::overlay_line_styles(base, extra), expected);
+        }
+    }
 
     #[test]
     fn line_numbers_render_as_line_numbers_ts() {

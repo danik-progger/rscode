@@ -260,13 +260,13 @@ impl Tokenization {
         // colorizedBracketPairsDecorationProvider.ts: with colorization off there are no bracket decorations.
         if !colorization.enabled {
             self.tokenize_for_view(lines, index);
-            return token_highlights(&theme.tokens, &self.lines.borrow().tokens[index], &ExpandedOffsets::new(&lines[index], tab_size));
+            return token_highlights(theme, &self.lines.borrow().tokens[index], &ExpandedOffsets::new(&lines[index], tab_size));
         }
         let brackets = self.colored_brackets(theme, languages, lines, index, colorization);
         self.tokenize_for_view(lines, index);
         let tokenized = self.lines.borrow();
         let expanded = ExpandedOffsets::new(&lines[index], tab_size);
-        let highlights = token_highlights(&theme.tokens, &tokenized.tokens[index], &expanded);
+        let highlights = token_highlights(theme, &tokenized.tokens[index], &expanded);
         let colored: Vec<_> = brackets.into_iter().map(|(range, color)| (expanded.at(range.start)..expanded.at(range.end), color)).collect();
         overlay_colors(highlights, &colored)
     }
@@ -279,7 +279,7 @@ impl Tokenization {
             return Vec::new();
         }
         let brackets = self.brackets(theme, languages, lines);
-        let colors = bracket_colors(theme);
+        let colors = &theme.bracket_palette;
         let unexpected = theme.color("editorBracketHighlight.unexpectedBracket.foreground").map(Hsla::from);
         brackets
             .line(index)
@@ -298,7 +298,7 @@ impl Tokenization {
             return Vec::new();
         }
         self.tokenize_to(lines, index);
-        token_highlights(&theme.tokens, &self.lines.borrow().tokens[index], &ExpandedOffsets::new(&lines[index], tab_size))
+        token_highlights(theme, &self.lines.borrow().tokens[index], &ExpandedOffsets::new(&lines[index], tab_size))
     }
 
     /// The minimap's view of line `index` (`getMinimapLinesRenderingData`): each token's end byte offset with
@@ -905,13 +905,16 @@ impl Default for BracketPairColorization {
 }
 
 /// The non-transparent `editorBracketHighlight.foreground1..6`, the colors levels cycle through.
-fn bracket_colors(theme: &Theme) -> Vec<Hsla> {
+pub(crate) fn bracket_colors(theme: &Theme) -> Vec<Hsla> {
     (1..=6).filter_map(|n| theme.color(&format!("editorBracketHighlight.foreground{n}"))).filter(|color| color.a > 0.).map(Into::into).collect()
 }
 
 /// The bracket colors over the token styles: a bracket keeps its token's font style.
 pub(crate) fn overlay_colors(highlights: Vec<(Range<usize>, HighlightStyle)>, colors: &[(Range<usize>, Hsla)]) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut result = Vec::new();
+    if colors.is_empty() {
+        return highlights;
+    }
+    let mut result = Vec::with_capacity(highlights.len());
     for (range, style) in highlights {
         let mut start = range.start;
         for (bracket, color) in colors.iter().filter(|(bracket, _)| bracket.start < range.end && bracket.end > range.start) {
@@ -937,23 +940,22 @@ pub(crate) fn overlay_colors(highlights: Vec<(Range<usize>, HighlightStyle)>, co
 
 /// The `.mtk*` styles of a line's tokens (`generateTokensCSSForColorMap`) over its tab-expanded text:
 /// token backgrounds are not drawn, as in the editor.
-fn token_highlights(theme: &textmate::Theme, tokens: &[Token], expanded: &ExpandedOffsets) -> Vec<(Range<usize>, HighlightStyle)> {
+fn token_highlights(theme: &Theme, tokens: &[Token], expanded: &ExpandedOffsets) -> Vec<(Range<usize>, HighlightStyle)> {
     let len = expanded.text.len();
-    let color_map = theme.color_map();
     tokens
         .iter()
         .filter(|token| token.start < token.end.min(len))
         .map(|token| {
-            let style = theme.style(&token.scopes);
+            let style = theme.tokens.style(&token.scopes);
             let range = expanded.at(token.start)..expanded.at(token.end.min(len));
-            let color = color_map.get(style.foreground).and_then(|hex| Rgba::try_from(hex.as_str()).ok());
+            let color = theme.token_palette.get(style.foreground).copied().flatten();
             let font_style = style.font_style.max(0);
             let highlight = HighlightStyle {
-                color: color.map(Into::into),
+                color,
                 font_style: (font_style & textmate::ITALIC != 0).then_some(FontStyle::Italic),
                 font_weight: (font_style & textmate::BOLD != 0).then_some(FontWeight::BOLD),
-                underline: (font_style & textmate::UNDERLINE != 0).then(|| UnderlineStyle { thickness: px(1.), color: color.map(Into::into), wavy: false }),
-                strikethrough: (font_style & textmate::STRIKETHROUGH != 0).then(|| StrikethroughStyle { thickness: px(1.), color: color.map(Into::into) }),
+                underline: (font_style & textmate::UNDERLINE != 0).then(|| UnderlineStyle { thickness: px(1.), color, wavy: false }),
+                strikethrough: (font_style & textmate::STRIKETHROUGH != 0).then(|| StrikethroughStyle { thickness: px(1.), color }),
                 ..Default::default()
             };
             (range, highlight)

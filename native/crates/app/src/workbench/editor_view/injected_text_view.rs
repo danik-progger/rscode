@@ -281,6 +281,13 @@ pub(super) fn shape_line(
 
 /// The drawn line of `text` in its `drawn_spans`; `runs` are by bytes of `expand_tabs(text)`.
 pub(super) fn line_text_pieces(runs: Vec<(Range<usize>, HighlightStyle)>, text: &str, layout: &LineLayout, tab_size: usize, char_width: f32) -> Vec<Div> {
+    // Without injected or hidden text the runs already index the single expanded span.
+    if layout.hidden().is_empty() && layout.injection_x().next().is_none() {
+        let rendered = expand_tabs(text, tab_size);
+        let len = rendered.len();
+        let runs = runs.into_iter().filter(|(range, _)| range.start < len && range.end > 0).map(|(range, style)| (range.start..range.end.min(len), style));
+        return vec![div().absolute().top_0().left(px(layout.char_x(0) * char_width)).whitespace_nowrap().child(StyledText::new(rendered).with_highlights(runs))];
+    }
     let (rendered, bytes, runs) = drawn_line(runs, text, layout, tab_size);
     let byte = |column: usize| bytes[column.min(bytes.len() - 1)];
     let mut pieces = Vec::new();

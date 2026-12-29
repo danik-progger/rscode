@@ -2,6 +2,8 @@
 //! breakpointEditorContribution.ts, the call stack line decorations of callStackEditorContribution.ts, and the
 //! breakpoint widget (breakpointWidget.ts) that edits a condition, hit count or log message in a zone below the line.
 
+use std::rc::Rc;
+
 use gpui::{AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Window, div, prelude::*, px};
 use serde_json::{Value, json};
 
@@ -268,14 +270,13 @@ impl Workbench {
     }
 
     /// The glyph margin of one line: its breakpoint, the stack frame arrow, or the hint under the pointer.
-    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, index: usize, width: f32, line_height: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, uri: Rc<Value>, uri_string: Rc<String>, index: usize, metrics: super::editor_view::EditorMetrics, cx: &mut Context<Self>) -> AnyElement {
         let line = index as u32 + 1;
-        let uri_string = editor.document().uri_string();
         let model = &self.debug.model;
         let debug_active = matches!(self.debug.state(), crate::debug::session::State::Running | crate::debug::session::State::Stopped);
         let dirty = editor.is_dirty();
         let breakpoint = model.breakpoints_in(&uri_string).find(|breakpoint| breakpoint.line_number() == line);
-        let mut cell = div().id(("glyph-margin", index)).relative().w(px(width)).h(px(line_height)).flex_none().flex().items_center().justify_center();
+        let mut cell = div().id(("glyph-margin", index)).relative().w(px(metrics.glyph_margin_width())).h(px(metrics.line_height)).flex_none().flex().items_center().justify_center();
         let frame = self.stack_frame_glyph(editor, line);
         let mut dot = None;
         match (breakpoint, frame) {
@@ -288,7 +289,7 @@ impl Workbench {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().child(self.breakpoint_icon(icon, 16.)));
             }
             // breakpointEditorContribution.ts `onMouseMove`: the hint only where breakpoints can be set.
-            (None, None) if self.debug_view_hint_line() == Some((uri_string.clone(), index)) && self.can_set_breakpoints_in(editor) => {
+            (None, None) if self.debug_view.hint.as_ref().is_some_and(|(resource, row)| *row == index && resource == uri_string.as_ref()) && self.can_set_breakpoints_in(editor) => {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.4).child(self.breakpoint_icon("debug-hint", 16.)));
             }
             (None, None) => cell = cell.children(self.test_glyph(editor, line, cx)),
@@ -300,14 +301,13 @@ impl Workbench {
         if let Some(color) = dot {
             cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().child(self.icon("debug-stackframe-dot", 16., 16., self.color(color))));
         }
-        let uri = editor.document().uri();
-        let hover_uri = uri_string.clone();
+        let hover_uri = uri_string;
         cell.cursor_pointer()
             .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| {
                 let hint = &mut workbench.debug_view.hint;
                 match hovered {
-                    true => *hint = Some((hover_uri.clone(), index)),
-                    false if hint.as_ref() == Some(&(hover_uri.clone(), index)) => *hint = None,
+                    true => *hint = Some(((*hover_uri).clone(), index)),
+                    false if hint.as_ref().is_some_and(|(resource, row)| *row == index && resource == hover_uri.as_ref()) => *hint = None,
                     false => return,
                 }
                 cx.notify();
@@ -326,10 +326,6 @@ impl Workbench {
                 workbench.show_line_number_context_menu(index, event.position, false, window, cx);
             }))
             .into_any_element()
-    }
-
-    fn debug_view_hint_line(&self) -> Option<(String, usize)> {
-        self.debug_view.hint.clone()
     }
 
     /// callStackEditorContribution.ts: the top frame of each stopped thread in this file, and the focused frame.
