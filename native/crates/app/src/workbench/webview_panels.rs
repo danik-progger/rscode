@@ -9,7 +9,7 @@ use std::rc::Rc;
 use exthost::session::{URL_PROTOCOL, VSBUFFER_KEY};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{App, Bounds, Context, Div, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
+use gpui::{App, Bounds, Context, Div, FocusHandle, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -47,7 +47,9 @@ pub struct WebviewPanels {
     /// The view states the host heard last.
     view_states: Value,
     /// The panel whose `webview/context` menu showed last, where its Cut, Copy and Paste run.
-    context_menu_panel: Option<String>,
+    pub(super) context_menu_panel: Option<String>,
+    /// Only the image viewer asked to copy may answer with clipboard bytes.
+    pub(super) pending_image_copy: Option<String>,
 }
 
 /// webviewEditorInput.ts `WebviewInput.resource`: `webview-panel/webview-<providerId>-<resourceId>`, the provider id
@@ -615,8 +617,12 @@ impl Workbench {
                 self.handle_release_notes_message(&message);
             }
             "onmessage" if panel.media.is_some() => {
-                let message = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
-                self.handle_media_preview_message(&event.id, &message, window, cx);
+                let message: Value = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+                if message["type"] == "copy-image" {
+                    self.finish_image_copy(&event.id, data, cx);
+                } else {
+                    self.handle_media_preview_message(&event.id, &message, window, cx);
+                }
             }
             "onmessage" => {
                 // serializeWebviewMessage ran in the host page's bridge: JSON text, the ArrayBuffers as base64.
@@ -945,6 +951,14 @@ impl Workbench {
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
+        // mediaPreviewActions.ts `registerImageViewerCopyCommand`: a focused viewer copies the image, not a selection.
+        if command == "copy" && args.is_empty()
+            && let Some(panel) = self.active_media_panel()
+            && panel.webview.as_ref().is_some_and(Webview::has_keyboard)
+            && self.request_image_copy(panel.handle.clone())
+        {
+            return true;
+        }
         let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
             let Some(handle) = self.webview_panels.context_menu_panel.clone() else { return false };
             self.webview_panel_mut(&handle).and_then(|panel| panel.webview.as_mut())
@@ -1118,6 +1132,21 @@ pub(super) fn page_keydown(data: &Value, element: bool, window: &mut Window, cx:
     }
 }
 
+/// The GPUI element that had the focus at a webview's last render. A click into the webview gives it the native keyboard
+/// at once, but GPUI's focus stays where it was until the host page reports `did-focus`, up to 250 ms later
+/// (docs/webviews.md, Traps). A render in between must not take the keyboard back, so only a focus that moved does.
+#[derive(Default)]
+pub(super) struct GpuiFocus(pub(super) Option<FocusHandle>);
+
+impl GpuiFocus {
+    /// Whether GPUI focused another of its elements since the last call: the webview gives the keyboard back.
+    pub(super) fn moved(&mut self, focused: &Option<FocusHandle>) -> bool {
+        let moved = focused.is_some() && *focused != self.0;
+        self.0.clone_from(focused);
+        moved
+    }
+}
+
 /// A `did-keydown` from the host page as the keystroke GPUI would have seen: index.html forwards the keys its
 /// frame does not handle, which upstream go to the workbench's keybinding service.
 pub(super) fn keystroke(data: &Value) -> Option<Keystroke> {
@@ -1180,6 +1209,20 @@ pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rscode#1615: a webview keeps the keyboard while the focus of before the click stands, and gives it back when an
+    /// element is focused after `did-focus` blurred GPUI, the same element included.
+    #[gpui::test]
+    fn a_webview_gives_the_keyboard_back_only_when_the_focus_moves(cx: &mut gpui::TestAppContext) {
+        let [search, editor] = cx.update(|cx| [cx.focus_handle(), cx.focus_handle()].map(Some));
+        let mut focus = GpuiFocus(search.clone());
+        assert!(!focus.moved(&search), "a render between the click and `did-focus`");
+        assert!(!focus.moved(&None), "`did-focus` blurred GPUI");
+        assert!(!focus.moved(&None));
+        assert!(focus.moved(&search), "a click back into the input");
+        assert!(!focus.moved(&search));
+        assert!(focus.moved(&editor));
+    }
 
     #[test]
     fn maps_forwarded_key_events_to_keystrokes() {
