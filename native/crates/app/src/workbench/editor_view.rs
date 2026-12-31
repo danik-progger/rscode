@@ -4376,6 +4376,51 @@ mod tests {
         (dir, workbench, cx)
     }
 
+    /// A row without a wrap or horizontal offset still clips its text layer to the row viewport.
+    #[gpui::test]
+    fn stationary_editor_row_keeps_its_viewport_clip(cx: &mut TestAppContext) {
+        use crate::editor::{Position, Selection};
+        use gpui::{Bounds, Hsla, point, px};
+
+        let settings = json!({ "editor.wordWrap": "off", "editor.minimap.enabled": false, "editor.rulers": [4], "editor.roundedSelection": false }).to_string();
+        let (dir, workbench, cx) = workbench_in("stationary-row-clip", &settings, cx);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, format!("{}\nnext row", "x".repeat(256))).unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(file, true, window, cx);
+            // Keep the head at column 1 so revealing the selection does not scroll to its far end.
+            workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: Position::new(0, 256), head: Position::new(0, 0) }]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (model_id, metrics, scale, colors) = workbench.update_in(cx, |workbench, window, _| {
+            let editor = workbench.editors.active().unwrap();
+            let metrics = workbench.editor_metrics(editor, window);
+            let segment = editor.segment(0);
+            assert_eq!(editor.scroll.left, 0.);
+            assert_eq!(segment.start_x(&editor.line_layout(0)) - segment.indent as f32, 0.);
+            assert!(workbench.wrapped_segment_bounds(segment, editor.scroll.left, metrics.char_width).is_none());
+            let colors: [Hsla; 2] = [workbench.color("editor.selectionBackground").into(), workbench.color("editor.inactiveSelectionBackground").into()];
+            (editor.model_id, metrics, window.scale_factor(), colors)
+        });
+        let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).unwrap();
+        let ruler = cx.debug_bounds(format!("ruler-{model_id}-0-line-0").leak()).expect("the ruler draws in the stationary row");
+        let left = area.left() + px(metrics.content_left());
+        assert!((f32::from(ruler.left() - left) - 4. * metrics.char_width).abs() <= 1., "the ruler stays at its column");
+        assert!(256. * metrics.char_width > f32::from(area.right() - left), "the selection overflows the viewport");
+        let viewport = Bounds::from_corners(point(left, ruler.top()), point(area.right(), ruler.bottom())).scale(scale);
+        let sample = point(left + px(2.), ruler.center().y).scale(scale);
+        let selection = cx.read_rendered_frame(|scene, _| scene.quads.iter().find(|quad| {
+            quad.background.as_solid().is_some_and(|color| colors.contains(&color)) && quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+        }).copied()).expect("the selection paints inside the row");
+        let clip = selection.content_mask.bounds;
+        let visible = selection.bounds.intersect(&clip);
+        for (actual, expected) in [(clip.left(), viewport.left()), (clip.top(), viewport.top()), (clip.right(), viewport.right()), (clip.bottom(), viewport.bottom()), (visible.left(), viewport.left()), (visible.right(), viewport.right())] {
+            assert!((actual.0 - expected.0).abs() <= 1., "the selection stays in its row: {selection:?}, viewport {viewport:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// dnd.ts _onEditorMouseDrop: releasing over text moves the selection in the editor that owns the drag.
     fn drag_selection_onto_text(cx: &mut TestAppContext, split: bool) {
         use crate::editor::{Position, Selection};

@@ -793,6 +793,85 @@ mod tests {
         workbench.extensions.push(exthost::scan::ScannedExtension { id: "a.node".into(), location: "/node".into(), description: description.into() });
     }
 
+    /// breakpointEditorContribution.ts: moving across glyph rows retargets the hint, and clicks toggle the
+    /// breakpoint for the displayed resource and 1-based line, not a neighbor or another resource.
+    #[gpui::test]
+    fn breakpoint_glyph_margin_tracks_resource_and_row(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext, point, px};
+
+        let (workbench, cx, _host) = workbench_with_tests("breakpoint-glyph-margin", &[], cx);
+        let (model_id, metrics, top, uri, other_uri) = workbench.update_in(cx, |workbench, window, cx| {
+            add_debugger(workbench);
+            let editor = workbench.editors.active().unwrap();
+            let uri = editor.document().uri_string();
+            let mut other = editor.document().uri();
+            other["path"] = json!(format!("{}.other.js", other["path"].as_str().unwrap()));
+            let other_uri = crate::debug::uri_string(&other);
+            let metrics = workbench.editor_metrics(editor, window);
+            let top = editor.line_top(0, workbench.editors.viewport) - editor.scroll.top;
+            let model_id = editor.model_id;
+            workbench.debug.model.add_breakpoints(&other, vec![BreakpointData::at(2)]);
+            workbench.debug_view.hint = Some((other_uri.clone(), 1));
+            cx.notify();
+            (model_id, metrics, top, uri, other_uri)
+        });
+        cx.run_until_parked();
+        let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).unwrap();
+        assert!(metrics.glyph_margin_width() > 0.);
+        let gutter = |row: usize| area.origin + point(px(metrics.glyph_margin_width() / 2.), px(top + (row as f32 + 0.5) * metrics.line_height));
+        let text = area.origin + point(px(metrics.content_left() + 10.), px(top + 0.5 * metrics.line_height));
+        let glyph_at = |cx: &mut VisualTestContext, row| {
+            cx.debug_bounds("codicon-circle-filled").is_some_and(|bounds| {
+                let offset = bounds.center() - gutter(row);
+                f32::from(offset.x).abs() <= 1. && f32::from(offset.y).abs() <= 1.
+            })
+        };
+        let hint = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.debug_view.hint.clone());
+        let lines = |cx: &mut VisualTestContext, resource: &str| workbench.read_with(cx, |workbench, _| workbench.debug.model.breakpoints_in(resource).map(|breakpoint| breakpoint.line_number()).collect::<Vec<_>>());
+
+        assert!(!glyph_at(cx, 1), "neither a hint nor a breakpoint from another resource is painted");
+        cx.simulate_mouse_move(gutter(0), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hint(cx), Some((uri.clone(), 0)));
+        assert!(glyph_at(cx, 0));
+
+        // A leave callback from this row must not clear a newer hint for another resource.
+        workbench.update(cx, |workbench, cx| {
+            workbench.debug_view.hint = Some((other_uri.clone(), 0));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(text, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hint(cx), Some((other_uri.clone(), 0)));
+        cx.simulate_mouse_move(gutter(0), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hint(cx), Some((uri.clone(), 0)));
+        cx.simulate_mouse_move(gutter(1), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hint(cx), Some((uri.clone(), 1)));
+        assert!(glyph_at(cx, 1) && !glyph_at(cx, 0));
+        cx.simulate_mouse_move(text, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hint(cx), None);
+        assert!(!glyph_at(cx, 1));
+
+        cx.simulate_mouse_move(gutter(1), None, Modifiers::none());
+        cx.simulate_click(gutter(1), Modifiers::none());
+        cx.simulate_mouse_move(text, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(lines(cx, &uri), [2]);
+        assert_eq!(lines(cx, &other_uri), [2]);
+        assert!(glyph_at(cx, 1), "a real breakpoint stays after hover leaves");
+        cx.simulate_mouse_move(gutter(1), None, Modifiers::none());
+        cx.simulate_click(gutter(1), Modifiers::none());
+        cx.simulate_mouse_move(text, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(lines(cx, &uri).is_empty());
+        assert_eq!(lines(cx, &other_uri), [2]);
+        assert!(!glyph_at(cx, 1));
+    }
+
     fn line_menu(workbench: &gpui::Entity<Workbench>, line: usize, cx: &mut gpui::VisualTestContext) -> Vec<crate::menus::MenuAction> {
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.show_line_number_context_menu(line, gpui::point(gpui::px(10.), gpui::px(40.)), false, window, cx);

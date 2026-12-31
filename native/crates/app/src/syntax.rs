@@ -1016,6 +1016,36 @@ mod tests {
     use crate::languages::Languages;
     use crate::theme::load_theme;
 
+    #[test]
+    fn overlay_colors_without_brackets_preserves_token_runs() {
+        let color = Some(gpui::rgb(0x123456).into());
+        let styled = HighlightStyle {
+            color,
+            font_style: Some(FontStyle::Italic),
+            font_weight: Some(FontWeight::BOLD),
+            underline: Some(UnderlineStyle { thickness: px(1.), color, wavy: false }),
+            strikethrough: Some(StrikethroughStyle { thickness: px(1.), color }),
+            ..Default::default()
+        };
+        let expected = vec![(0..3, styled), (5..8, HighlightStyle::default()), (8..10, styled)];
+        let highlights = expected.clone();
+        let buffer = highlights.as_ptr();
+        let unchanged = overlay_colors(highlights, &[]);
+        assert_eq!(unchanged, expected);
+        assert_eq!(unchanged.as_ptr(), buffer, "no bracket colors need no new runs");
+        assert!(overlay_colors(vec![], &[]).is_empty());
+
+        // A nonempty overlay still splits the run and recolors only the bracket and its decorations.
+        let bracket_color = gpui::rgb(0xaabbcc).into();
+        let recolored = HighlightStyle {
+            color: Some(bracket_color),
+            underline: styled.underline.map(|underline| UnderlineStyle { color: Some(bracket_color), ..underline }),
+            strikethrough: styled.strikethrough.map(|strikethrough| StrikethroughStyle { color: Some(bracket_color), ..strikethrough }),
+            ..styled
+        };
+        assert_eq!(overlay_colors(vec![(0..3, styled)], &[(1..2, bracket_color)]), [(0..1, styled), (1..2, recolored), (2..3, styled)]);
+    }
+
     /// The default themes the colorize results hold, by file name (`getThemeName` in themes.test.contribution.ts).
     const THEMES: [&str; 10] = ["dark_plus", "light_plus", "dark_vs", "light_vs", "hc_black", "dark_modern", "hc_light", "light_modern", "2026-dark", "2026-light"];
 
