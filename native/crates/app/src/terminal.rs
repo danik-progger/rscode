@@ -157,13 +157,22 @@ pub struct TerminalInstance {
     pub ime_generation: u64,
 }
 
+/// Four pending commands retain at most four bounded selections and 1 MiB of
+/// subsequent input per terminal, including while a confirmation is open.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_PENDING_PASTES: usize = 4;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PASTE_INPUT_BUDGET: usize = 256 * 1024;
+
 /// One clipboard read, followed by the user input issued before the next read.
 /// The next paste may finish reading early, but waits for this one and its prompt.
 #[cfg(any(target_os = "linux", test))]
 struct PendingPaste {
     read: futures::future::AbortHandle,
     next: Option<futures::channel::oneshot::Sender<()>>,
-    input: Vec<PendingInput>,
+    /// None once pressure canceled this paste and released all the waiting input.
+    input: Option<Vec<PendingInput>>,
+    bytes: usize,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -171,6 +180,16 @@ enum PendingInput {
     Input(String),
     SendText(String),
     MouseMove(String),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PendingInput {
+    fn cost(&self) -> usize {
+        // Charge even empty messages, limiting replay to 512 events per paste.
+        match self {
+            Self::Input(data) | Self::SendText(data) | Self::MouseMove(data) => data.capacity().max(512),
+        }
+    }
 }
 
 /// The pump owns the receiving end for exactly one launch. Dropping its future also
@@ -700,14 +719,63 @@ impl TerminalInstance {
     }
 
     #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn paste_overflowed(&self) -> bool {
+        self.pending_pastes.front().is_some_and(|paste| paste.input.is_none())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn can_queue_paste(&self) -> bool {
+        self.pending_pastes.len() < MAX_PENDING_PASTES && !self.paste_overflowed()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn queue_paste(&mut self, read: futures::future::AbortHandle) -> Option<futures::channel::oneshot::Receiver<()>> {
         let turn = self.pending_pastes.back_mut().map(|previous| {
             let (next, turn) = futures::channel::oneshot::channel();
             previous.next = Some(next);
             turn
         });
-        self.pending_pastes.push_back(PendingPaste { read, next: None, input: Vec::new() });
+        self.pending_pastes.push_back(PendingPaste { read, next: None, input: Some(Vec::new()), bytes: 0 });
         turn
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn replay_input(&mut self, input: PendingInput) {
+        match input {
+            PendingInput::Input(data) => self.input_now(&data),
+            PendingInput::SendText(text) => self.send_text_now(&text),
+            PendingInput::MouseMove(report) => self.write_input_now(&report),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn queue_input(&mut self, input: PendingInput) {
+        let paste = self.pending_pastes.back_mut().expect("a clipboard read is pending");
+        let Some(buffer) = &mut paste.input else { return self.replay_input(input) };
+        let motion = matches!(input, PendingInput::MouseMove(_));
+        if motion && matches!(buffer.last(), Some(PendingInput::MouseMove(_))) {
+            paste.bytes -= buffer.pop().unwrap().cost();
+        }
+        if input.cost() <= PASTE_INPUT_BUDGET - paste.bytes {
+            paste.bytes += input.cost();
+            buffer.push(input);
+            return;
+        }
+        if motion {
+            return;
+        }
+        // A producer can keep calling sendText even behind a modal prompt. Cancel
+        // the clipboard operations before releasing keys, preserving their order.
+        // Keep the command slots until their futures retire so a late answer cannot
+        // consume a new queue or deliver the canceled paste.
+        for index in 0..self.pending_pastes.len() {
+            let paste = &mut self.pending_pastes[index];
+            paste.read.abort();
+            for entry in paste.input.take().unwrap_or_default() {
+                self.replay_input(entry);
+            }
+        }
+        self.replay_input(input);
     }
 
     /// Only user input waits for clipboard data. Terminal protocol replies keep their
@@ -715,13 +783,10 @@ impl TerminalInstance {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn finish_paste(&mut self) -> bool {
         let Some(paste) = self.pending_pastes.pop_front() else { return false };
-        let had_input = !paste.input.is_empty();
-        for input in paste.input {
-            match input {
-                PendingInput::Input(data) => self.input_now(&data),
-                PendingInput::SendText(text) => self.send_text_now(&text),
-                PendingInput::MouseMove(report) => self.write_input_now(&report),
-            }
+        let input = paste.input.unwrap_or_default();
+        let had_input = !input.is_empty();
+        for entry in input {
+            self.replay_input(entry);
         }
         if let Some(next) = paste.next {
             let _ = next.send(());
@@ -732,9 +797,8 @@ impl TerminalInstance {
     /// Typed input: the terminal follows the input (xterm.js `scrollOnUserInput`).
     pub fn input(&mut self, data: &str) {
         #[cfg(any(target_os = "linux", test))]
-        if let Some(paste) = self.pending_pastes.back_mut() {
-            paste.input.push(PendingInput::Input(data.to_owned()));
-            return;
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::Input(data.to_owned()));
         }
         self.input_now(data);
     }
@@ -749,9 +813,8 @@ impl TerminalInstance {
     /// Hover reports still reach the process and recorder without acting as typed text.
     pub(crate) fn write_input(&mut self, data: &str) {
         #[cfg(any(target_os = "linux", test))]
-        if let Some(paste) = self.pending_pastes.back_mut() {
-            paste.input.push(PendingInput::MouseMove(data.to_owned()));
-            return;
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::MouseMove(data.to_owned()));
         }
         self.write_input_now(data);
     }
@@ -788,9 +851,8 @@ impl TerminalInstance {
             text.push('\r');
         }
         #[cfg(any(target_os = "linux", test))]
-        if let Some(paste) = self.pending_pastes.back_mut() {
-            paste.input.push(PendingInput::SendText(text));
-            return;
+        if self.has_pending_paste() {
+            return self.queue_input(PendingInput::SendText(text));
         }
         self.send_text_now(&text);
     }
@@ -1106,12 +1168,16 @@ pub enum PasteCheck {
 /// not run; the rest asks. A boolean is the legacy form (`true` is `auto`), anything else is `auto`.
 pub fn check_paste(text: &str, bracketed: bool, warning: &serde_json::Value) -> PasteCheck {
     // `text.split(/\r?\n/)`: a CR goes only with the LF after it.
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.len() - 1;
-    for line in &mut lines[..last] {
+    // Keep only the preview. A clipboard full of newlines otherwise allocates
+    // a slice descriptor per byte before we can ask for confirmation.
+    let mut lines = text.split('\n');
+    let mut preview: Vec<_> = lines.by_ref().take(PASTE_PREVIEW_LINES).collect();
+    let count = preview.len() + lines.count();
+    let terminated = (count - 1).min(preview.len());
+    for line in &mut preview[..terminated] {
         *line = line.strip_suffix('\r').unwrap_or(line);
     }
-    if lines.len() == 1 {
+    if count == 1 {
         return PasteCheck::Paste(text.to_owned());
     }
     let warning = match warning {
@@ -1126,11 +1192,11 @@ pub fn check_paste(text: &str, bracketed: bool, warning: &serde_json::Value) -> 
         if bracketed {
             return PasteCheck::Paste(text.to_owned());
         }
-        if lines.len() == 2 && lines[1].chars().all(crate::fuzzy_scorer::is_js_whitespace) {
-            return PasteCheck::Paste(lines[0].to_owned());
+        if count == 2 && preview[1].chars().all(crate::fuzzy_scorer::is_js_whitespace) {
+            return PasteCheck::Paste(preview[0].to_owned());
         }
     }
-    PasteCheck::Ask { count: lines.len(), preview: lines.into_iter().take(PASTE_PREVIEW_LINES).map(str::to_owned).collect() }
+    PasteCheck::Ask { count, preview: preview.into_iter().map(str::to_owned).collect() }
 }
 
 /// terminalClipboard.ts `text.replace(/\r?\n/g, '')`: the text of a "Paste as one line".
@@ -1159,7 +1225,7 @@ pub fn paste_prompt(count: usize, preview: &[String]) -> (String, String) {
     let mut detail = crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#preview"), "Preview:").into_owned();
     for line in preview.iter().take(PASTE_PREVIEW_LINES) {
         detail.push('\n');
-        if line.encode_utf16().count() <= PASTE_PREVIEW_LINE_LENGTH {
+        if line.encode_utf16().take(PASTE_PREVIEW_LINE_LENGTH + 1).count() <= PASTE_PREVIEW_LINE_LENGTH {
             detail.push_str(line);
             continue;
         }

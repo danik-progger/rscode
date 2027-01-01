@@ -1943,7 +1943,7 @@ impl X11Client {
         &self,
         primary: bool,
         fallback: Option<&'static str>,
-    ) -> gpui::Task<Option<gpui::ClipboardSelection>> {
+    ) -> gpui::Task<Option<gpui::ClipboardOffer>> {
         let clipboard = self.0.borrow().clipboard.clone();
         let executor = self.with_common(|c| c.foreground_executor.background_executor());
         let selection = if primary {
@@ -1952,13 +1952,23 @@ impl X11Client {
             clipboard::ClipboardKind::Clipboard
         };
         let generation = clipboard.generation(selection);
+        let Some(permit) = clipboard.clone().reserve_read(selection) else {
+            return gpui::Task::ready(None);
+        };
         let deadline = Instant::now() + gpui::CLIPBOARD_SELECTION_TIMEOUT;
         executor.spawn(async move {
-            clipboard
+            let (data, owner) = clipboard
                 .get_text_or_format(selection, fallback, generation, deadline)
                 .await
                 .context("X11: Failed to read selection")
-                .log_with_level(log::Level::Debug)
+                .log_with_level(log::Level::Debug)?;
+            Some(gpui::ClipboardOffer {
+                selection: data,
+                still_owned: Some(Box::new(move || {
+                    let _permit = &permit;
+                    clipboard.is_current(selection, generation, owner)
+                })),
+            })
         })
     }
 

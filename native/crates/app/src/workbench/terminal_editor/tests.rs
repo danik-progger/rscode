@@ -367,6 +367,14 @@ fn terminal_focused(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTe
     workbench.update_in(cx, |workbench, window, _| workbench.terminal_view.focus.is_focused(window))
 }
 
+/// terminal_editor_body forwards editor_focus to its terminal on the next paint.
+/// The status bar keeps its own focus across frames while the read is pending.
+fn focus_status_bar(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.status_bar_focus, cx));
+    cx.run_until_parked();
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window)));
+}
+
 fn delayed_paste_workbench<'a>(cx: &'a mut TestAppContext, name: &str) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
     let (workbench, cx, dir) = paste_workbench(cx, name, "");
     cx.update(|window, _| window.activate_window());
@@ -377,8 +385,8 @@ fn delayed_paste_workbench<'a>(cx: &'a mut TestAppContext, name: &str) -> (gpui:
 
 /// Complete the X11 selection read independently of the order in which the commands ran.
 fn delayed_paste(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, middle_selection: bool) -> futures::channel::oneshot::Sender<Option<gpui::ClipboardSelection>> {
-    let (sender, receiver) = futures::channel::oneshot::channel();
-    let read = cx.spawn(move |_| async move { receiver.await.unwrap() });
+    let (sender, receiver) = futures::channel::oneshot::channel::<Option<gpui::ClipboardSelection>>();
+    let read = cx.spawn(move |_| async move { receiver.await.unwrap().map(gpui::ClipboardOffer::from) });
     workbench.update_in(cx, |workbench, window, cx| {
         let id = workbench.terminal_view.active_instance_id().unwrap();
         drop(workbench.await_terminal_paste(id, read, middle_selection, window, cx));
@@ -390,12 +398,11 @@ fn delayed_paste(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestC
 #[gpui::test]
 fn delayed_empty_command_paste_focuses_but_a_failed_read_or_empty_middle_click_does_not(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = delayed_paste_workbench(cx, "delayed-empty-paste");
-    workbench.update_in(cx, |workbench, window, cx| {
+    workbench.update(cx, |workbench, _| {
         let colors = crate::terminal::colors::TerminalColors::new(&workbench.theme);
         workbench.terminal_view.active_instance_mut().unwrap().process(b"\x1b[?2004h", &colors);
-        window.focus(&workbench.editor_focus, cx);
     });
-    cx.run_until_parked();
+    focus_status_bar(&workbench, cx);
     for (middle, selection, delivered) in [
         (false, None, false),
         (true, Some(gpui::ClipboardSelection::Text(String::new())), false),
@@ -407,6 +414,7 @@ fn delayed_empty_command_paste_focuses_but_a_failed_read_or_empty_middle_click_d
         read.send(selection).unwrap();
         cx.run_until_parked();
         assert_eq!(terminal_focused(&workbench, cx), delivered);
+        assert_eq!(workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window)), !delivered);
         assert_eq!(pasted(), if delivered { "\x1b[200~\x1b[201~" } else { "" });
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -417,8 +425,7 @@ fn delayed_empty_command_paste_focuses_but_a_failed_read_or_empty_middle_click_d
 #[gpui::test]
 fn an_empty_paste_can_focus_the_terminal_before_a_queued_file_paste(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-file-queue");
-    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
-    cx.run_until_parked();
+    focus_status_bar(&workbench, cx);
     let first = delayed_paste(&workbench, cx, false);
     let second = delayed_paste(&workbench, cx, false);
     let third = delayed_paste(&workbench, cx, false);
@@ -430,8 +437,7 @@ fn an_empty_paste_can_focus_the_terminal_before_a_queued_file_paste(cx: &mut Tes
     second.send(Some(gpui::ClipboardSelection::Fallback(format!("{file}\nuntitled:other").into_bytes()))).unwrap();
     cx.run_until_parked();
     assert_eq!(pasted(), expected.to_string_lossy());
-    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
-    cx.run_until_parked();
+    focus_status_bar(&workbench, cx);
     workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx));
     cx.run_until_parked();
     let _ = third.send(Some(gpui::ClipboardSelection::Text("stale".into())));
@@ -492,8 +498,103 @@ fn overlapping_terminal_pastes_do_not_multiply_the_wait_for_a_stalled_owner(cx: 
 }
 
 #[gpui::test]
+fn a_completed_clipboard_paste_is_revalidated_after_a_slow_primary_selection(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-owner-replaced");
+    let primary = delayed_paste(&workbench, cx, true);
+    let owner = Arc::new(AtomicUsize::new(1));
+    let checked = Arc::new(AtomicUsize::new(0));
+    let clipboard = gpui::ClipboardOffer {
+        selection: gpui::ClipboardSelection::Text("B".into()),
+        still_owned: Some(Box::new({
+            let (owner, checked) = (owner.clone(), checked.clone());
+            move || {
+                checked.fetch_add(1, Ordering::SeqCst);
+                owner.load(Ordering::SeqCst) == 1
+            }
+        })),
+    };
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.terminal_view.active_instance_id().unwrap();
+        drop(workbench.await_terminal_paste(id, gpui::Task::ready(Some(clipboard)), false, window, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(checked.load(Ordering::SeqCst), 0);
+    assert_eq!(pasted(), "");
+    owner.store(2, Ordering::SeqCst); // Copy C after B has completed.
+    primary.send(Some(gpui::ClipboardSelection::Text("A".into()))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(checked.load(Ordering::SeqCst), 1);
+    assert_eq!(pasted(), "A\r", "drop B and keep the following key");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn terminal_paste_bounds_pending_reads_and_coalesces_only_adjacent_motion(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-bounds");
+    let reads: Vec<_> = (0..crate::terminal::MAX_PENDING_PASTES).map(|_| delayed_paste(&workbench, cx, false)).collect();
+    let excess = workbench.update_in(cx, |workbench, window, cx| {
+        let terminal = workbench.terminal_view.active_instance_mut().unwrap();
+        assert!(!terminal.can_queue_paste());
+        for _ in 0..1024 {
+            terminal.write_input("motion");
+        }
+        terminal.write_input("last");
+        terminal.input("k");
+        terminal.write_input("after");
+        let id = terminal.id;
+        workbench.await_terminal_paste(id, gpui::Task::ready(None), false, window, cx)
+    });
+    assert!(matches!(excess, crate::commands::Outcome::Ready(Err(_))));
+    assert_eq!(pasted(), "");
+    for read in reads {
+        read.send(Some(gpui::ClipboardSelection::Text("p".into()))).unwrap();
+    }
+    cx.run_until_parked();
+    assert_eq!(pasted(), format!("{}lastkafter", "p".repeat(crate::terminal::MAX_PENDING_PASTES)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn terminal_paste_pressure_preserves_keys_and_cancels_even_the_open_confirmation(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-input-pressure");
+    let first = delayed_paste(&workbench, cx, false);
+    cx.simulate_keystrokes("x");
+    let second = delayed_paste(&workbench, cx, false);
+    cx.simulate_keystrokes("enter");
+    second.send(Some(gpui::ClipboardSelection::Text("later".into()))).unwrap();
+    first.send(Some(gpui::ClipboardSelection::Text("a\nb".into()))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(dialog_messages(&workbench, cx).len(), 1);
+    assert_eq!(pasted(), "");
+    let text = "s".repeat(crate::terminal::PASTE_INPUT_BUDGET + 1);
+    workbench.update(cx, |workbench, _| {
+        let terminal = workbench.terminal_view.active_instance_mut().unwrap();
+        terminal.send_text(&text, true);
+        terminal.input("z");
+        assert!(terminal.paste_overflowed());
+    });
+    assert_eq!(pasted(), format!("x\r{text}\rz"));
+    workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
+    cx.run_until_parked();
+    assert_eq!(pasted(), "", "the late answer cannot insert either canceled paste");
+    let next = delayed_paste(&workbench, cx, false);
+    next.send(Some(gpui::ClipboardSelection::Text("new".into()))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(pasted(), "new");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn a_ready_terminal_paste_waits_for_the_previous_prompt_even_past_the_read_deadline(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-prompt-queue");
+    workbench.update(cx, |workbench, _| {
+        workbench.update_setting("window.dialogStyle", serde_json::json!("native"));
+        assert!(!workbench.uses_custom_dialogs());
+    });
     for (button, expected) in [(0, "a\rbxnext"), (2, "xnext")] {
         let first = delayed_paste(&workbench, cx, false);
         cx.simulate_keystrokes("x");
@@ -501,6 +602,7 @@ fn a_ready_terminal_paste_waits_for_the_previous_prompt_even_past_the_read_deadl
         second.send(Some(gpui::ClipboardSelection::Text("next".into()))).unwrap();
         first.send(Some(gpui::ClipboardSelection::Text("a\nb".into()))).unwrap();
         cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
         cx.executor().advance_clock(gpui::CLIPBOARD_SELECTION_TIMEOUT);
         cx.run_until_parked();
         assert_eq!(dialog_messages(&workbench, cx).len(), 1);

@@ -1188,7 +1188,7 @@ impl Platform for LinuxPlatform {
         &self,
         primary: bool,
         fallback: Option<&'static str>,
-    ) -> Option<Task<Option<gpui::ClipboardSelection>>> {
+    ) -> Option<Task<Option<gpui::ClipboardOffer>>> {
         match &*self.connection.borrow() {
             DisplayConnection::X11(client) => Some(client.read_selection_async(primary, fallback)),
             _ => None,

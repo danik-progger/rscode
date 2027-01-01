@@ -586,7 +586,7 @@ pub trait Platform: 'static {
         &self,
         _primary: bool,
         _fallback: Option<&'static str>,
-    ) -> Option<Task<Option<ClipboardSelection>>> {
+    ) -> Option<Task<Option<ClipboardOffer>>> {
         None
     }
 
@@ -3330,8 +3330,39 @@ pub enum ClipboardSelection {
     Fallback(Vec<u8>),
 }
 
+/// A selection whose owner may change while a previous command is pending.
+pub struct ClipboardOffer {
+    /// Data fetched under one owner.
+    pub selection: ClipboardSelection,
+    /// A blocking owner check that also holds the backend's read slot until
+    /// the consumer has finished with the data, including any confirmation.
+    pub still_owned: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl From<ClipboardSelection> for ClipboardOffer {
+    fn from(selection: ClipboardSelection) -> Self {
+        Self { selection, still_owned: None }
+    }
+}
+
+impl ClipboardOffer {
+    /// Discard data from a replaced offer without querying the display on the UI thread.
+    pub fn revalidate(self, executor: &BackgroundExecutor) -> Task<Option<Self>> {
+        if self.still_owned.is_none() {
+            return Task::ready(Some(self));
+        }
+        executor.spawn(async move {
+            let current = self.still_owned.as_ref().is_some_and(|check| check());
+            current.then_some(self)
+        })
+    }
+}
+
 /// Total time to wait for an asynchronous selection read, including time queued behind another read.
 pub const CLIPBOARD_SELECTION_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Maximum bytes in an asynchronous selection, including all chunks of one transfer.
+pub const MAX_CLIPBOARD_SELECTION_BYTES: usize = 4 * 1024 * 1024;
 
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -99,6 +99,10 @@ impl PasteTarget {
 
     fn current(self, view: &TerminalView) -> bool {
         view.instance(self.id).is_some_and(|instance| {
+            #[cfg(any(target_os = "linux", test))]
+            if self.queued && instance.paste_overflowed() {
+                return false;
+            }
             instance.launched == self.launched && instance.exit_code.is_none() && !instance.waiting_on_exit
         })
     }
@@ -741,8 +745,8 @@ impl Workbench {
         self.commands.register("workbench.action.terminal.pasteSelection", |workbench, _, window, cx| {
             // An empty selection clipboard is the empty string, which `_paste` still pastes and focuses for.
             let Some(id) = workbench.terminal_view.active_instance_id() else { return Outcome::done() };
-            if let Some(read) = cx.read_selection_async(true, None) {
-                return workbench.await_terminal_paste(id, read, false, window, cx);
+            if let Some(outcome) = workbench.request_selection_paste(id, true, false, window, cx) {
+                return outcome;
             }
             let text = cx.read_from_primary().and_then(|item| item.text()).unwrap_or_default();
             workbench.paste_ready_text(id, text, false, window, cx)
@@ -2285,8 +2289,8 @@ impl Workbench {
     /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         #[cfg(target_os = "linux")]
-        if let Some(read) = cx.read_selection_async(false, Some(crate::clipboard::FILE_FORMAT)) {
-            return self.await_terminal_paste(id, read, false, window, cx);
+        if let Some(outcome) = self.request_selection_paste(id, false, false, window, cx) {
+            return outcome;
         }
         let mut text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         if text.is_empty()
@@ -2297,11 +2301,26 @@ impl Workbench {
         self.paste_ready_text(id, text, false, window, cx)
     }
 
+    #[cfg(target_os = "linux")]
+    fn request_selection_paste(&mut self, id: u32, primary: bool, middle: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
+        if !self.terminal_view.instance(id)?.can_queue_paste() {
+            return Some(Outcome::error("Too many pending terminal pastes"));
+        }
+        let read = cx.read_selection_async(primary, (!primary).then_some(crate::clipboard::FILE_FORMAT))?;
+        if middle {
+            self.sync_terminals_to_host();
+        }
+        Some(self.await_terminal_paste(id, read, middle, window, cx))
+    }
+
     fn paste_ready_text(&mut self, id: u32, text: String, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let Some(instance) = self.terminal_view.instance(id) else { return Outcome::done() };
         #[cfg(any(target_os = "linux", test))]
         if instance.has_pending_paste() {
-            let read = gpui::Task::ready(Some(gpui::ClipboardSelection::Text(text)));
+            if text.len() > gpui::MAX_CLIPBOARD_SELECTION_BYTES {
+                return Outcome::error("Terminal paste is too large to queue");
+            }
+            let read = gpui::Task::ready(Some(gpui::ClipboardSelection::Text(text).into()));
             return self.await_terminal_paste(id, read, middle_selection, window, cx);
         }
         self.paste_into_terminal(PasteTarget::new(instance, false), text, middle_selection, window, cx)
@@ -2309,14 +2328,19 @@ impl Workbench {
 
     /// An X11 owner (including GTK in this process) may need our event loop to answer.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn await_terminal_paste(&mut self, id: u32, read: gpui::Task<Option<gpui::ClipboardSelection>>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(super) fn await_terminal_paste(&mut self, id: u32, read: gpui::Task<Option<gpui::ClipboardOffer>>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         use futures::future::{Either, abortable, select};
 
         let Some(instance) = self.terminal_view.instance_mut(id).filter(|instance| instance.exit_code.is_none() && !instance.waiting_on_exit) else { return Outcome::done() };
+        if !instance.can_queue_paste() {
+            return Outcome::error("Too many pending terminal pastes");
+        }
         let target = PasteTarget::new(instance, true);
         // Start the timer at submission. Even if an X server call itself stalls, later
         // input cannot be held indefinitely. A confirmation prompt has no timeout.
-        let timeout = cx.background_executor().timer(gpui::CLIPBOARD_SELECTION_TIMEOUT);
+        let executor = cx.background_executor().clone();
+        let started = std::time::Instant::now();
+        let timeout = executor.timer(gpui::CLIPBOARD_SELECTION_TIMEOUT);
         let (read, cancel) = abortable(select(read, timeout));
         let turn = instance.queue_paste(cancel.clone());
         let focus = window.focused(cx);
@@ -2341,14 +2365,35 @@ impl Workbench {
         });
         let (done, pending) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
-            let selection = match read.await {
-                Ok(Either::Left((selection, _))) => selection,
+            let offer = match read.await {
+                Ok(Either::Left((offer, _))) => offer,
                 _ => None,
             };
-            if let Some(turn) = turn && turn.await.is_err() {
-                let _ = done.send(Ok(Value::Null));
-                return;
-            }
+            let offer = if let Some(turn) = turn {
+                // A CLIPBOARD result can wait behind a stalled PRIMARY read or
+                // a confirmation. Recheck the owner at delivery using only the
+                // unspent I/O budget. Time spent waiting for a user is separate.
+                let remaining = gpui::CLIPBOARD_SELECTION_TIMEOUT.saturating_sub(started.elapsed());
+                if turn.await.is_err() {
+                    let _ = done.send(Ok(Value::Null));
+                    return;
+                }
+                match offer {
+                    Some(offer) if !cancel.is_aborted() && !remaining.is_zero() => {
+                        match select(offer.revalidate(&executor), executor.timer(remaining)).await {
+                            Either::Left((offer, _)) => offer,
+                            Either::Right(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                offer
+            };
+            let (selection, reservation) = match offer {
+                Some(offer) => (Some(offer.selection), offer.still_owned),
+                None => (None, None),
+            };
             let outcome = workbench.update_in(cx, |workbench, window, cx| {
                 drop((blur, terminal_blur, activation));
                 let same_focus = if workbench.terminal_view.paste_focus_revision == revision {
@@ -2374,6 +2419,7 @@ impl Workbench {
                 Ok(Outcome::Pending(answer)) => answer.await.unwrap_or(Ok(Value::Null)),
                 Err(_) => Ok(Value::Null),
             };
+            drop(reservation);
             let _ = workbench.update(cx, |workbench, cx| {
                 if let Some(instance) = workbench.terminal_view.instance_mut(id)
                     && instance.launched == target.launched && instance.finish_paste()
@@ -2438,7 +2484,15 @@ impl Workbench {
             crate::terminal::PasteCheck::Ask { count, preview } => (count, preview),
         };
         let (message, detail) = crate::terminal::paste_prompt(count, &preview);
-        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Warning, &message, Some(&detail), &crate::terminal::paste_buttons().each_ref().map(|label| label.as_ref()), Some(&crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#doNotAskAgain"), "Do not ask me again")), cx);
+        let buttons = crate::terminal::paste_buttons();
+        let checkbox = crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#doNotAskAgain"), "Do not ask me again");
+        // A native GTK dialog deactivates the parent window. Keep this confirmation in
+        // the workbench so a real FocusOut can still cancel the queued X11 reads.
+        let answer = if target.queued && !self.skip_dialogs {
+            self.show_custom_message_box(gpui::PromptLevel::Warning, message, Some(detail), buttons.map(|label| label.into_owned()).into(), Some((checkbox.into_owned(), false)), cx)
+        } else {
+            crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Warning, &message, Some(&detail), &buttons.each_ref().map(|label| label.as_ref()), Some(&checkbox), cx)
+        };
         let (done, pending) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
             let text = match answer.await {
@@ -2884,9 +2938,7 @@ impl Workbench {
                 return;
             }
             #[cfg(target_os = "linux")]
-            if let Some(read) = cx.read_selection_async(true, None) {
-                self.sync_terminals_to_host();
-                drop(self.await_terminal_paste(id, read, true, window, cx));
+            if self.request_selection_paste(id, true, true, window, cx).is_some() {
                 return;
             }
             if let Some(text) = selection_clipboard_text(cx) {

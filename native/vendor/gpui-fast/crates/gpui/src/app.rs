@@ -2094,7 +2094,7 @@ impl App {
         &self,
         primary: bool,
         fallback: Option<&'static str>,
-    ) -> Option<Task<Option<crate::ClipboardSelection>>> {
+    ) -> Option<Task<Option<crate::ClipboardOffer>>> {
         self.platform.read_selection_async(primary, fallback)
     }
 
