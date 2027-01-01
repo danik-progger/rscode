@@ -164,12 +164,17 @@ pub(crate) const MAX_PENDING_PASTES: usize = 4;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const PASTE_INPUT_BUDGET: usize = 256 * 1024;
 
+/// At most one confirmation per earlier command in the bounded paste queue.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) type PasteConfirmations = Vec<std::ops::Range<Instant>>;
+
 /// One clipboard read, followed by the user input issued before the next read.
 /// The next paste may finish reading early, but waits for this one and its prompt.
 #[cfg(any(target_os = "linux", test))]
 struct PendingPaste {
     read: futures::future::AbortHandle,
-    next: Option<futures::channel::oneshot::Sender<()>>,
+    next: Option<futures::channel::oneshot::Sender<PasteConfirmations>>,
+    confirmations: PasteConfirmations,
     /// None once pressure canceled this paste and released all the waiting input.
     input: Option<Vec<PendingInput>>,
     bytes: usize,
@@ -729,13 +734,13 @@ impl TerminalInstance {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn queue_paste(&mut self, read: futures::future::AbortHandle) -> Option<futures::channel::oneshot::Receiver<()>> {
+    pub(crate) fn queue_paste(&mut self, read: futures::future::AbortHandle) -> Option<futures::channel::oneshot::Receiver<PasteConfirmations>> {
         let turn = self.pending_pastes.back_mut().map(|previous| {
             let (next, turn) = futures::channel::oneshot::channel();
             previous.next = Some(next);
             turn
         });
-        self.pending_pastes.push_back(PendingPaste { read, next: None, input: Some(Vec::new()), bytes: 0 });
+        self.pending_pastes.push_back(PendingPaste { read, next: None, confirmations: Vec::new(), input: Some(Vec::new()), bytes: 0 });
         turn
     }
 
@@ -781,15 +786,20 @@ impl TerminalInstance {
     /// Only user input waits for clipboard data. Terminal protocol replies keep their
     /// own flow-control budget and can still answer the process while a paste is pending.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn finish_paste(&mut self) -> bool {
+    pub(crate) fn finish_paste(&mut self, confirmation: Option<std::ops::Range<Instant>>) -> bool {
         let Some(paste) = self.pending_pastes.pop_front() else { return false };
         let input = paste.input.unwrap_or_default();
         let had_input = !input.is_empty();
         for entry in input {
             self.replay_input(entry);
         }
-        if let Some(next) = paste.next {
-            let _ = next.send(());
+        if let Some(confirmation) = confirmation {
+            for waiting in &mut self.pending_pastes {
+                waiting.confirmations.push(confirmation.clone());
+            }
+        }
+        if let Some(next) = paste.next && let Some(waiting) = self.pending_pastes.front_mut() {
+            let _ = next.send(std::mem::take(&mut waiting.confirmations));
         }
         had_input
     }

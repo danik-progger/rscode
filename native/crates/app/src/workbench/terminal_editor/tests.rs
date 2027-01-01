@@ -394,6 +394,23 @@ fn delayed_paste(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestC
     sender
 }
 
+/// Model a completed read whose X11 owner query never returns. A pending
+/// task lets the GPUI test clock advance without blocking its executor.
+fn stalled_paste_owner_check(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, key: &str) -> std::rc::Rc<std::cell::Cell<bool>> {
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    let checking = started.clone();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.terminal_view.active_instance_id().unwrap();
+        let read = gpui::Task::ready(Some(gpui::ClipboardSelection::Text("stale".into()).into()));
+        drop(workbench.await_terminal_paste_with(id, read, false, move |_, executor| {
+            checking.set(true);
+            executor.spawn(std::future::pending())
+        }, window, cx));
+        workbench.terminal_view.instance_mut(id).unwrap().input(key);
+    });
+    started
+}
+
 /// terminalClipboard.test.ts "Empty clipboard": _paste("") still focuses and calls xterm's paste.
 #[gpui::test]
 fn delayed_empty_command_paste_focuses_but_a_failed_read_or_empty_middle_click_does_not(cx: &mut TestAppContext) {
@@ -483,17 +500,69 @@ fn overlapping_terminal_pastes_do_not_multiply_the_wait_for_a_stalled_owner(cx: 
     cx.simulate_keystrokes("enter");
     let second = delayed_paste(&workbench, cx, false);
     cx.simulate_keystrokes("enter");
+    let check = stalled_paste_owner_check(&workbench, cx, "x");
     cx.run_until_parked();
     assert_eq!(pasted(), "");
     cx.executor().advance_clock(gpui::CLIPBOARD_SELECTION_TIMEOUT);
     cx.run_until_parked();
-    assert_eq!(pasted(), "\r\r");
+    assert_eq!(pasted(), "\r\rx");
+    assert!(!check.get(), "the deadline elapsed before revalidation could start");
     for read in [first, second] {
         let _ = read.send(Some(gpui::ClipboardSelection::Text("late".into())));
     }
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(pasted(), "\r");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn terminal_paste_revalidation_charges_queue_time_but_excludes_confirmation(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-owner-deadline");
+    let timeout = gpui::CLIPBOARD_SELECTION_TIMEOUT;
+    let remaining = timeout / 4;
+    for (text, expected) in [("A", "A"), ("a\nb", "a\rb")] {
+        let primary = delayed_paste(&workbench, cx, text == "A");
+        let checks = ["1", "2", "3"].map(|key| stalled_paste_owner_check(&workbench, cx, key));
+        cx.run_until_parked();
+        cx.executor().advance_clock(timeout - remaining);
+        primary.send(Some(gpui::ClipboardSelection::Text(text.into()))).unwrap();
+        cx.run_until_parked();
+        if text.contains('\n') {
+            assert_eq!(dialog_messages(&workbench, cx).len(), 1);
+            cx.executor().advance_clock(timeout * 2);
+            assert!(!checks[0].get());
+            workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(pasted(), expected);
+        assert!(checks[0].get());
+        cx.executor().advance_clock(remaining / 2);
+        cx.run_until_parked();
+        assert_eq!(pasted(), "");
+        cx.executor().advance_clock(remaining / 2);
+        cx.run_until_parked();
+        assert_eq!(pasted(), "123", "all keys are released at the submission deadline plus the prompt");
+        assert!(!checks[1].get() && !checks[2].get());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn leaving_the_terminal_interrupts_an_active_paste_owner_check_without_reordering_keys(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = delayed_paste_workbench(cx, "paste-owner-cancel");
+    let primary = delayed_paste(&workbench, cx, true);
+    let checking = stalled_paste_owner_check(&workbench, cx, "b");
+    let waiting = stalled_paste_owner_check(&workbench, cx, "c");
+    primary.send(Some(gpui::ClipboardSelection::Text("A".into()))).unwrap();
+    cx.run_until_parked();
+    assert!(checking.get());
+    assert_eq!(pasted(), "A");
+    let before = cx.executor().now();
+    focus_status_bar(&workbench, cx);
+    assert_eq!(cx.executor().now(), before);
+    assert_eq!(pasted(), "bc");
+    assert!(!waiting.get(), "the canceled successor still waited its turn");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

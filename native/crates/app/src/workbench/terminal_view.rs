@@ -2329,6 +2329,19 @@ impl Workbench {
     /// An X11 owner (including GTK in this process) may need our event loop to answer.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn await_terminal_paste(&mut self, id: u32, read: gpui::Task<Option<gpui::ClipboardOffer>>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.await_terminal_paste_with(id, read, middle_selection, gpui::ClipboardOffer::revalidate, window, cx)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn await_terminal_paste_with(
+        &mut self,
+        id: u32,
+        read: gpui::Task<Option<gpui::ClipboardOffer>>,
+        middle_selection: bool,
+        revalidate: impl FnOnce(gpui::ClipboardOffer, &gpui::BackgroundExecutor) -> gpui::Task<Option<gpui::ClipboardOffer>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
         use futures::future::{Either, abortable, select};
 
         let Some(instance) = self.terminal_view.instance_mut(id).filter(|instance| instance.exit_code.is_none() && !instance.waiting_on_exit) else { return Outcome::done() };
@@ -2339,9 +2352,11 @@ impl Workbench {
         // Start the timer at submission. Even if an X server call itself stalls, later
         // input cannot be held indefinitely. A confirmation prompt has no timeout.
         let executor = cx.background_executor().clone();
-        let started = std::time::Instant::now();
-        let timeout = executor.timer(gpui::CLIPBOARD_SELECTION_TIMEOUT);
-        let (read, cancel) = abortable(select(read, timeout));
+        let deadline = executor.now() + gpui::CLIPBOARD_SELECTION_TIMEOUT;
+        let timeout = executor.timer(deadline.saturating_duration_since(executor.now()));
+        // Both I/O phases can be interrupted. The turn itself is never skipped,
+        // even on cancellation, so only the head can release buffered input.
+        let (mut canceled, cancel) = abortable(std::future::pending::<()>());
         let turn = instance.queue_paste(cancel.clone());
         let focus = window.focused(cx);
         let revision = self.terminal_view.paste_focus_revision;
@@ -2365,24 +2380,27 @@ impl Workbench {
         });
         let (done, pending) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
-            let offer = match read.await {
-                Ok(Either::Left((offer, _))) => offer,
-                _ => None,
+            let offer = match select(select(timeout, &mut canceled), read).await {
+                Either::Left(_) => None,
+                Either::Right((offer, _)) => offer,
             };
             let offer = if let Some(turn) = turn {
-                // A CLIPBOARD result can wait behind a stalled PRIMARY read or
-                // a confirmation. Recheck the owner at delivery using only the
-                // unspent I/O budget. Time spent waiting for a user is separate.
-                let remaining = gpui::CLIPBOARD_SELECTION_TIMEOUT.saturating_sub(started.elapsed());
-                if turn.await.is_err() {
+                let ready = executor.now();
+                let Ok(confirmations) = turn.await else {
                     let _ = done.send(Ok(Value::Null));
                     return;
-                }
+                };
+                // Earlier reads and owner checks consume the same deadline. Exclude
+                // only the time this already-read offer waited for user confirmation.
+                let paused: Duration = confirmations.into_iter()
+                    .map(|prompt| prompt.end.saturating_duration_since(prompt.start.max(ready)))
+                    .sum();
+                let remaining = (deadline + paused).saturating_duration_since(executor.now());
                 match offer {
                     Some(offer) if !cancel.is_aborted() && !remaining.is_zero() => {
-                        match select(offer.revalidate(&executor), executor.timer(remaining)).await {
-                            Either::Left((offer, _)) => offer,
-                            Either::Right(_) => None,
+                        match select(select(executor.timer(remaining), canceled), revalidate(offer, &executor)).await {
+                            Either::Left(_) => None,
+                            Either::Right((offer, _)) => offer,
                         }
                     }
                     _ => None,
@@ -2414,15 +2432,21 @@ impl Workbench {
                 };
                 workbench.paste_into_terminal(target, text, middle_selection, window, cx)
             });
+            let mut confirmation = None;
             let result = match outcome {
                 Ok(Outcome::Ready(result)) => result,
-                Ok(Outcome::Pending(answer)) => answer.await.unwrap_or(Ok(Value::Null)),
+                Ok(Outcome::Pending(answer)) => {
+                    let opened = executor.now();
+                    let result = answer.await.unwrap_or(Ok(Value::Null));
+                    confirmation = Some(opened..executor.now());
+                    result
+                }
                 Err(_) => Ok(Value::Null),
             };
             drop(reservation);
             let _ = workbench.update(cx, |workbench, cx| {
                 if let Some(instance) = workbench.terminal_view.instance_mut(id)
-                    && instance.launched == target.launched && instance.finish_paste()
+                    && instance.launched == target.launched && instance.finish_paste(confirmation)
                 {
                     workbench.sync_terminals_to_host();
                     workbench.notify_terminal_parts(id, cx);
