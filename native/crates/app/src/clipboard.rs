@@ -42,7 +42,8 @@ pub fn first_file_resource(cx: &App) -> Option<PathBuf> {
 }
 
 pub(crate) fn first_file_in(data: &[u8]) -> Option<PathBuf> {
-    String::from_utf8_lossy(data).split('\n').next().and_then(file_path)
+    let first = data.split(|byte| *byte == b'\n').next()?;
+    file_path(&String::from_utf8_lossy(first))
 }
 
 /// The clipboard's `code/file-list` as raw lines, URIs that are not files included.

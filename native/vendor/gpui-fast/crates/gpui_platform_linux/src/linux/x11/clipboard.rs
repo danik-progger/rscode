@@ -34,7 +34,7 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         xproto::{
@@ -207,6 +207,18 @@ struct ClipboardData {
     format: Atom,
 }
 
+fn fits_change_property8(bytes: usize, limit: usize) -> bool {
+    // x11rb checks the bit count in u32 before serializing the 8-bit data.
+    if bytes > (u32::MAX / 8) as usize {
+        return false;
+    }
+    // ChangeProperty has a 24-byte header. BIG-REQUESTS adds a length word
+    // when the padded request no longer fits the normal 16-bit word count.
+    let size = 24 + bytes.next_multiple_of(4);
+    let extra = if size > u16::MAX as usize * 4 { 4 } else { 0 };
+    size + extra <= limit
+}
+
 enum ReadSelNotifyResult {
     GotData(ClipboardData),
     IncrStarted,
@@ -290,7 +302,13 @@ impl Inner {
     /// `formats` must be a slice of atoms, where each atom represents a target format.
     /// The first format from `formats`, which the clipboard owner supports will be the
     /// format of the return value.
-    fn read(&self, formats: &[Atom], selection: ClipboardKind) -> Result<ClipboardData> {
+    fn read(
+        &self,
+        formats: &[Atom],
+        selection: ClipboardKind,
+        deadline: Option<Instant>,
+    ) -> Result<ClipboardData> {
+        check_deadline(deadline)?;
         // if we are the current owner, we can get the current clipboard ourselves
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
@@ -308,8 +326,8 @@ impl Inner {
         let reader = XContext::new(&self.display)?;
 
         let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
-                Err(err @ Error::Unknown { .. }) => return Err(err),
+            match self.read_single(&reader, selection, self.atoms.TARGETS, deadline) {
+                Err(err @ Error::Unknown { .. }) if deadline.is_some() => return Err(err),
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
@@ -331,7 +349,7 @@ impl Inner {
             };
 
         if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
+            let data = self.read_single(&reader, selection, format, deadline)?;
             if !formats.contains(&data.format) {
                 // This shouldn't happen since the format is from the TARGETS list.
                 log::trace!(
@@ -346,7 +364,7 @@ impl Inner {
 
         log::trace!("Falling back on attempting to convert clipboard to each format.");
         for format in formats {
-            match self.read_single(&reader, selection, *format) {
+            match self.read_single(&reader, selection, *format, deadline) {
                 Ok(data) => {
                     if formats.contains(&data.format) {
                         return Ok(data);
@@ -384,7 +402,9 @@ impl Inner {
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
+        deadline: Option<Instant>,
     ) -> Result<ClipboardData> {
+        check_deadline(deadline)?;
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
         reader
@@ -412,7 +432,10 @@ impl Inner {
 
         let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 
+        // The INCR inactivity timeout resets on each chunk. It cannot extend the
+        // deadline shared by TARGETS, text and the optional fallback format.
         while Instant::now() < timeout_end {
+            check_deadline(deadline)?;
             let event = reader.conn.poll_for_event().map_err(into_unknown)?;
             let event = match event {
                 Some(e) => e,
@@ -468,8 +491,11 @@ impl Inner {
                 ),
             }
         }
-        // An unresponsive owner cannot answer another request for each fallback format.
-        Err(Error::unknown("Timed out waiting for the X11 selection owner"))
+        if deadline.is_some() {
+            return Err(Error::unknown("Timed out waiting for the X11 selection owner"));
+        }
+        log::info!("Time-out hit while reading the clipboard.");
+        Err(Error::ContentNotAvailable)
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -724,23 +750,27 @@ impl Inner {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
-                    Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
-                    }
-                    None => false,
-                };
+                // Refuse only this conversion with SelectionNotify(None) when the
+                // request is too large. Keep serving subsequent copies.
+                let conn = &self.server.conn;
+                success = data_list
+                    .iter()
+                    .find(|d| d.format == event.target)
+                    .is_some_and(|data| {
+                        fits_change_property8(data.bytes.len(), conn.maximum_request_bytes())
+                            && conn
+                                .change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    &data.bytes,
+                                )
+                                .inspect_err(|err| {
+                                    log::warn!("Failed to write X11 selection: {err}")
+                                })
+                                .is_ok()
+                    });
             } else {
                 // This must mean that we lost ownership of the data
                 // since the other side requested the selection.
@@ -876,6 +906,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 if let Some(selection) = context.kind_of(event.selection) {
                     let selection = context.selection_of(selection);
                     let mut data_guard = selection.data.write();
+                    selection.generation.fetch_add(1, Ordering::Release);
                     *data_guard = None;
 
                     // It is important that this mutex is locked at the time of calling
@@ -954,6 +985,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     }
 }
 
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(Error::unknown("Timed out waiting for the X11 selection owner"));
+    }
+    Ok(())
+}
+
 pub(crate) struct Clipboard {
     inner: Arc<Inner>,
 }
@@ -1027,7 +1065,7 @@ impl Clipboard {
     /// The data `selection` holds under the MIME type `format`.
     pub(crate) fn get_format(&self, format: &str, selection: ClipboardKind) -> Result<Vec<u8>> {
         let atom = self.format_atom(format)?;
-        Ok(self.inner.read(&[atom], selection)?.bytes)
+        Ok(self.inner.read(&[atom], selection, None)?.bytes)
     }
 
     fn format_atom(&self, format: &str) -> Result<Atom> {
@@ -1054,7 +1092,6 @@ impl Clipboard {
         }
     }
 
-    #[allow(unused)]
     pub(crate) fn set_image(
         &self,
         image: Image,
@@ -1064,7 +1101,7 @@ impl Clipboard {
         let format = self.image_format_atom(image.format);
         let data = vec![ClipboardData {
             bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
+            format,
         }];
         self.inner.write(data, selection, wait)
     }
@@ -1102,30 +1139,38 @@ impl Clipboard {
         selection: ClipboardKind,
         fallback: Option<&str>,
         generation: usize,
-    ) -> Result<(String, Vec<u8>)> {
+        deadline: Instant,
+    ) -> Result<gpui::ClipboardSelection> {
+        use gpui::ClipboardSelection;
+
         // Only one worker per selection may block on an unresponsive X11 owner.
         let _read = self.inner.selection_of(selection).reads.lock().await;
         if self.generation(selection) != generation {
             return Err(Error::ContentNotAvailable);
         }
-        let text = match self.inner.read(&self.text_formats(), selection) {
-            Ok(data) => self.decode_text(data).unwrap_or_else(|err| {
-                log::debug!("Cannot decode clipboard text, trying fallback: {err}");
-                String::new()
-            }),
+        let deadline = Some(deadline);
+        let text = match self.inner.read(&self.text_formats(), selection, deadline) {
+            Ok(data) => self.decode_text(data)?,
             Err(Error::ContentNotAvailable) => String::new(),
             Err(err) => return Err(err),
         };
-        let files = if text.is_empty() && let Some(format) = fallback {
-            self.get_format(format, selection)?
+        let content = if text.is_empty() && let Some(format) = fallback {
+            check_deadline(deadline)?;
+            let atom = self.format_atom(format)?;
+            match self.inner.read(&[atom], selection, deadline) {
+                Ok(data) => ClipboardSelection::Fallback(data.bytes),
+                Err(Error::ContentNotAvailable) => ClipboardSelection::Text(text),
+                Err(err) => return Err(err),
+            }
         } else {
-            Vec::new()
+            ClipboardSelection::Text(text)
         };
         // A local copy can replace the offer between text and file reads.
+        check_deadline(deadline)?;
         if self.generation(selection) != generation {
             return Err(Error::ContentNotAvailable);
         }
-        Ok((text, files))
+        Ok(content)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
@@ -1141,7 +1186,7 @@ impl Clipboard {
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(&text_format_atoms);
 
-        let result = self.inner.read(&format_atoms, selection)?;
+        let result = self.inner.read(&format_atoms, selection, None)?;
 
         log::trace!(
             "read clipboard as format {:?}",
@@ -1374,5 +1419,115 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_size_includes_padding_and_big_requests_length() {
+        let normal = u16::MAX as usize * 4;
+        assert!(fits_change_property8(normal - 24, normal));
+        assert!(!fits_change_property8(normal - 23, normal + 4));
+        assert!(fits_change_property8(normal - 23, normal + 8));
+        assert!(!fits_change_property8(1 << 29, usize::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "owns the selection on an isolated X server (xvfb-run)"]
+    fn terminal_paste_distinguishes_empty_fallback_and_stale_selections() {
+        use gpui::ClipboardSelection;
+
+        let clipboard = Clipboard::new(&std::env::var("DISPLAY").unwrap()).unwrap();
+        let selection = ClipboardKind::Primary;
+        let format = "code/file-list";
+        let read = |generation, deadline| {
+            futures::executor::block_on(clipboard.get_text_or_format(
+                selection,
+                Some(format),
+                generation,
+                deadline,
+            ))
+        };
+        let deadline = Instant::now() + gpui::CLIPBOARD_SELECTION_TIMEOUT;
+        clipboard
+            .set_text("".into(), selection, WaitConfig::None)
+            .unwrap();
+        let first = clipboard.generation(selection);
+        assert!(matches!(read(first, deadline), Ok(ClipboardSelection::Text(s)) if s.is_empty()));
+        clipboard
+            .set_formats(
+                Some(String::new()),
+                vec![(format.into(), b"file:///tmp/a".to_vec())],
+                selection,
+                WaitConfig::None,
+            )
+            .unwrap();
+        let second = clipboard.generation(selection);
+        assert!(read(first, deadline).is_err());
+        assert!(read(second, Instant::now()).is_err());
+        assert!(matches!(read(second, deadline), Ok(ClipboardSelection::Fallback(data)) if data.as_slice() == b"file:///tmp/a"));
+    }
+
+    #[test]
+    #[ignore = "owns the clipboard on an isolated X server (xvfb-run)"]
+    fn refusing_an_oversized_image_keeps_the_clipboard_alive() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let clipboard = Clipboard::new(&display).unwrap();
+        // Another connection exercises SelectionRequest instead of reading the owner's cache.
+        let reader = XContext::new(&display).unwrap();
+        let selection = ClipboardKind::Clipboard;
+        let atoms = &clipboard.inner.atoms;
+        let read = |target| clipboard.inner.read_single(&reader, selection, target, None);
+        let write = |bytes| {
+            let image = Image::from_bytes(ImageFormat::Png, bytes);
+            clipboard
+                .set_image(image, selection, WaitConfig::None)
+                .unwrap();
+        };
+
+        write(vec![1, 2, 3]);
+        let targets = Inner::parse_formats(&read(atoms.TARGETS).unwrap().bytes);
+        assert!(targets.contains(&atoms.PNG__MIME));
+        assert!(!targets.contains(&atoms.UTF8_STRING));
+        assert_eq!(read(atoms.PNG__MIME).unwrap().bytes, [1, 2, 3]);
+
+        let limit = clipboard.inner.server.conn.maximum_request_bytes();
+        // With BIG-REQUESTS the extra length word alone puts this over the limit.
+        let size = if limit > u16::MAX as usize * 4 + 4 {
+            limit - 24
+        } else {
+            limit
+        };
+        write(vec![0; size]);
+        // read_single maps both a refusal and a timeout to ContentNotAvailable.
+        reader
+            .conn
+            .convert_selection(
+                reader.win_id,
+                atoms.CLIPBOARD,
+                atoms.PNG__MIME,
+                atoms.ARBOARD_CLIPBOARD,
+                Time::CURRENT_TIME,
+            )
+            .unwrap();
+        reader.conn.flush().unwrap();
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        loop {
+            if let Some(Event::SelectionNotify(reply)) = reader.conn.poll_for_event().unwrap() {
+                assert_eq!(reply.target, atoms.PNG__MIME);
+                assert_eq!(reply.property, NONE);
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing SelectionNotify");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        clipboard
+            .set_text("next".into(), selection, WaitConfig::None)
+            .unwrap();
+        assert_eq!(read(atoms.UTF8_STRING).unwrap().bytes, b"next");
     }
 }

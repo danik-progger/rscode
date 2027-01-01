@@ -2088,12 +2088,13 @@ impl App {
     }
 
     /// Reads text or a fallback format off the UI thread when the platform supports it.
+    /// A failed or superseded read resolves to `None`, distinct from an empty selection.
     #[cfg(target_os = "linux")]
     pub fn read_selection_async(
         &self,
         primary: bool,
         fallback: Option<&'static str>,
-    ) -> Option<Task<(String, Vec<u8>)>> {
+    ) -> Option<Task<Option<crate::ClipboardSelection>>> {
         self.platform.read_selection_async(primary, fallback)
     }
 
@@ -2156,6 +2157,15 @@ impl App {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     pub fn write_clipboard_format(&self, format: &str, data: Vec<u8>, beside_text: bool) {
         self.platform.write_clipboard_format(format, data, beside_text)
+    }
+
+    /// Keeps `item`, which the app is about to put on the clipboard through another connection of its own to the
+    /// display server, and returns the MIME type to offer beside it: an offer with that type is read as `item`, as this
+    /// thread cannot wait for data it has to write itself. `None` where the platform has no such connection. Only
+    /// available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn mirror_clipboard(&self, item: ClipboardItem) -> Option<String> {
+        self.platform.mirror_clipboard(item)
     }
 
     /// Reads the clipboard's data under the MIME type (on Windows the clipboard format) `format`. Only available on
