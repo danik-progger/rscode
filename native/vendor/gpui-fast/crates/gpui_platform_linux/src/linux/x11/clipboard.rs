@@ -1182,7 +1182,15 @@ impl Clipboard {
             return Ok((ClipboardSelection::Text(String::new()), owner));
         }
         let text = match self.inner.read(&self.text_formats(), selection, deadline) {
-            Ok(data) => self.decode_text(data)?,
+            Ok(data) => match self.decode_text(data) {
+                Ok(text) => text,
+                Err(Error::ConversionFailure) if fallback.is_some() => {
+                    // A broken text target need not invalidate the same owner's file list.
+                    log::trace!("Invalid clipboard text, trying the file list");
+                    String::new()
+                }
+                Err(err) => return Err(err),
+            },
             Err(Error::ContentNotAvailable) => String::new(),
             Err(err) => return Err(err),
         };
@@ -1515,6 +1523,12 @@ mod tests {
         assert!(read(first, deadline).is_err());
         assert!(read(second, Instant::now()).is_err());
         assert!(matches!(read(second, deadline), Ok((ClipboardSelection::Fallback(data), _)) if data.as_slice() == b"file:///tmp/a"));
+        let malformed = ClipboardData { bytes: vec![0xff], format: clipboard.inner.atoms.UTF8_STRING };
+        let file = ClipboardData { bytes: b"file:///tmp/b".to_vec(), format: clipboard.format_atom(format).unwrap() };
+        clipboard.inner.write(vec![malformed, file], selection, WaitConfig::None).unwrap();
+        let third = clipboard.generation(selection);
+        assert!(matches!(read(third, deadline), Ok((ClipboardSelection::Fallback(data), _)) if data.as_slice() == b"file:///tmp/b"));
+        assert!(matches!(futures::executor::block_on(clipboard.get_text_or_format(selection, None, third, deadline)), Err(Error::ConversionFailure)));
         clipboard
             .set_text("a".repeat(gpui::MAX_CLIPBOARD_SELECTION_BYTES + 1).into(), selection, WaitConfig::None)
             .unwrap();
