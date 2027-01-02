@@ -48,6 +48,7 @@
 			"appended": "La til {0} i den eksisterende .gitignore-filen i prosjektroten",
 			"command": "Legg til Gitignore",
 			"created": "Opprettet .gitignore-filen i prosjektroten basert på {0}",
+			"dirty": "Lagre {0} før du legger til filer.",
 			"downloadFailed": "Nedlasting av .gitignore-malene mislyktes med statuskode {0}",
 			"noFolder": "Ingen arbeidsområde/mappe er åpen",
 			"notOnDisk": "{0} er ikke en mappe på denne disken",

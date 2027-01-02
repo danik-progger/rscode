@@ -50,6 +50,7 @@
 			"appended": "Đã nối thêm {0} vào .gitignore hiện có trong thư mục gốc của dự án",
 			"command": "Thêm Gitignore",
 			"created": "Đã tạo tệp .gitignore trong thư mục gốc của dự án dựa trên {0}",
+			"dirty": "Hãy lưu {0} trước khi thêm tệp vào đó.",
 			"downloadFailed": "Tải xuống các mẫu .gitignore không thành công với mã trạng thái {0}",
 			"noFolder": "Không có không gian làm việc/thư mục nào đang mở",
 			"notOnDisk": "{0} không phải là thư mục trên đĩa này",

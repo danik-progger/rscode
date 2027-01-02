@@ -50,6 +50,7 @@
 			"appended": "{0} ditambahkan ke .gitignore yang ada di root proyek",
 			"command": "Tambahkan Gitignore",
 			"created": "File .gitignore dibuat di root proyek berdasarkan {0}",
+			"dirty": "Simpan {0} sebelum menambahkan file.",
 			"downloadFailed": "Gagal mengunduh templat .gitignore dengan kode status {0}",
 			"noFolder": "Tidak ada ruang kerja/direktori yang terbuka",
 			"notOnDisk": "{0} bukan folder di disk ini",
