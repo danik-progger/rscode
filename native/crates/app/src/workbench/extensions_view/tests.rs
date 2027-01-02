@@ -60,6 +60,14 @@ fn installed_groups_survive_refresh(cx: &mut gpui::TestAppContext) {
         assert_eq!(pane, 0);
         assert_eq!(wb.extensions_viewlet.panes[pane].extensions[row].identifier().id, "pub.multi");
     });
+    workbench.update_in(cx, |wb, window, cx| {
+        wb.extensions_viewlet.focused = Some((0, 1));
+        wb.extensions_viewlet.selected = Some((0, 1));
+        wb.extensions_viewlet.search_focus.clone().focus(window, cx);
+        drop(wb.execute_command("workbench.views.extensions.installedFeatures.focus", Vec::new(), window, cx));
+        assert_eq!(wb.extensions_viewlet.focused, Some((0, 1)));
+        assert_eq!(wb.extensions_viewlet.selected, Some((0, 1)));
+    });
 }
 
 #[test]

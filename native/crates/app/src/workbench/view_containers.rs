@@ -371,9 +371,12 @@ impl Workbench {
                 }) {
                     let pane = &workbench.extensions_viewlet.panes[index];
                     if matches!(pane.descriptor.id, "workbench.views.extensions.installedFeatures" | "workbench.views.extensions.installedThemes" | "workbench.views.extensions.installedLanguages") {
-                        let row = (!pane.extensions.is_empty()).then_some((index, 0));
-                        if row.is_some() {
-                            pane.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        let viewlet = &workbench.extensions_viewlet;
+                        let row = [viewlet.focused, viewlet.selected].into_iter().flatten()
+                            .find(|&(group, row)| group == index && row < pane.extensions.len())
+                            .or_else(|| (!pane.extensions.is_empty()).then_some((index, 0)));
+                        if let Some((_, row)) = row {
+                            pane.scroll.scroll_to_item(row, gpui::ScrollStrategy::Top);
                         }
                         workbench.expand_pane(PaneContainer::Extensions, pane.descriptor.id, cx);
                         workbench.extensions_viewlet.focused = row;
