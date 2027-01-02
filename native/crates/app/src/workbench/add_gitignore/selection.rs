@@ -45,25 +45,30 @@ pub(super) fn append(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other(localize_key(Some("rscode/workbench/addGitignore#regularFile"), "Expected a regular .gitignore file").into_owned()));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    if text.contains(&0) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let start = text.len();
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline: &[u8] = if text.windows(2).any(|pair| pair == b"\r\n") { b"\r\n" } else { b"\n" };
     for (relative, rule) in rules {
+        let rule = rule.as_bytes();
         let mut later_negation = false;
-        if text.lines().rev().any(|line| {
-            later_negation |= line.starts_with('!');
+        if text.rsplit(|&byte| byte == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            later_negation |= line.starts_with(b"!");
             line == rule || line == &rule[1..]
         }) && (!later_negation || still_ignored(root, &relative)?) {
             continue;
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push_str(newline);
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            text.extend_from_slice(newline);
         }
-        text.push_str(&rule);
-        text.push_str(newline);
+        text.extend_from_slice(rule);
+        text.extend_from_slice(newline);
     }
-    file.write_all(&text.as_bytes()[start..])
+    file.write_all(&text[start..])
 }
 
 // A later negation can be a glob. Ask Git only when an existing rule might have been overridden.
@@ -98,14 +103,14 @@ fn a_later_negation_overrides_only_the_matching_rule() {
     fs::create_dir(&root).unwrap();
     assert!(Command::new("git").args(["init", "--quiet"]).arg(&root).status().unwrap().success());
     let ignore = root.join(".gitignore");
-    fs::write(&ignore, "/a.txt\n/b.txt\n!a.*").unwrap();
+    fs::write(&ignore, b"# caf\xe9\n/a.txt\n/b.txt\n!a.*").unwrap();
     let paths = [root.join("a.txt"), root.join("b.txt")];
     for path in &paths {
         fs::write(path, "").unwrap();
     }
     for _ in 0..2 {
         append(&root, &paths).unwrap();
-        assert_eq!(fs::read_to_string(&ignore).unwrap(), "/a.txt\n/b.txt\n!a.*\n/a.txt\n");
+        assert_eq!(fs::read(&ignore).unwrap(), b"# caf\xe9\n/a.txt\n/b.txt\n!a.*\n/a.txt\n");
     }
     fs::remove_dir_all(root).unwrap();
 }
