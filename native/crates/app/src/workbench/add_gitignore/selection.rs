@@ -1,10 +1,11 @@
 //! Explorer rules belong to the deepest registered Git repository containing the selection.
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use crate::nls::localize_key;
 
 pub(super) fn root_for<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
-    let root = roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count())?;
-    let relative = path.strip_prefix(root).ok()?;
+    let root = roots.iter().filter(|root| files::path_is_equal_or_parent(path, root)).max_by_key(|root| root.components().count())?;
+    let relative = files::strip_prefix_platform(path, root)?;
     if relative.as_os_str().is_empty() || relative.file_name()?.eq_ignore_ascii_case(".gitignore") || relative.components().any(|part| !matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))) {
         return None;
     }
@@ -15,9 +16,9 @@ pub(super) fn append(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
     let mut rules = Vec::new();
     for path in paths {
         let mut rule = String::new();
-        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-        for component in relative {
-            let name = component.to_str().filter(|name| !name.contains(['\r', '\n'])).ok_or_else(|| io::Error::other("Cannot represent this file name in .gitignore"))?;
+        let relative = files::strip_prefix_platform(path, root).ok_or(io::ErrorKind::InvalidInput)?;
+        for component in &relative {
+            let name = component.to_str().filter(|name| !name.contains(['\r', '\n'])).ok_or_else(|| io::Error::other(localize_key(Some("rscode/workbench/addGitignore#invalidName"), "Cannot represent this file name in .gitignore").into_owned()))?;
             rule.push('/');
             for ch in name.chars() {
                 if "\\*?[]!# ".contains(ch) {
@@ -33,7 +34,7 @@ pub(super) fn append(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
     }
     let path = root.join(".gitignore");
     if path.symlink_metadata().is_ok_and(|file| !file.is_file()) {
-        return Err(io::Error::other("Refusing to write a link or non-file .gitignore"));
+        return Err(io::Error::other(localize_key(Some("rscode/workbench/addGitignore#unsafeTarget"), "Refusing to write a link or non-file .gitignore").into_owned()));
     }
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
@@ -42,7 +43,7 @@ pub(super) fn append(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
     std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     let mut file = options.read(true).append(true).create(true).open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Expected a regular .gitignore file"));
+        return Err(io::Error::other(localize_key(Some("rscode/workbench/addGitignore#regularFile"), "Expected a regular .gitignore file").into_owned()));
     }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -53,7 +54,7 @@ pub(super) fn append(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
         if text.lines().rev().any(|line| {
             later_negation |= line.starts_with('!');
             line == rule || line == &rule[1..]
-        }) && (!later_negation || still_ignored(root, relative)?) {
+        }) && (!later_negation || still_ignored(root, &relative)?) {
             continue;
         }
         if !text.is_empty() && !text.ends_with('\n') {
@@ -79,6 +80,13 @@ fn still_ignored(root: &Path, relative: &Path) -> io::Result<bool> {
         Some(1) => Ok(false),
         _ => Err(io::Error::other(String::from_utf8_lossy(&result.stderr).into_owned())),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_matches_the_registered_git_root_across_directory_casing() {
+    let root = PathBuf::from(r"C:\Work\Repo");
+    assert_eq!(root_for(std::slice::from_ref(&root), Path::new(r"c:\work\repo\a.txt")), Some(root.as_path()));
 }
 
 #[test]

@@ -1287,6 +1287,7 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
             // Short titles and stable-only entries absent from the OSS reference's menu dump, and the menus it has
             // no scope for.
             let value = match (item.menu, title.as_str()) {
+                (MenuId::ExplorerContext, "Add to .gitignore") => crate::nls::localize_key(Some("rscode/workbench/addGitignore#addSelection"), title),
                 (MenuId::EditorContext, "Toggle Block Comment Around Lines") => crate::nls::localize_key(Some("rscode/editor/comment#blockCommentLines"), title),
                 (MenuId::MenubarAppearanceMenu, "Menu &&Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBar"), title),
                 (MenuId::TitleBarContext | MenuId::TitleBarTitleContext, "Menu Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBarNoMnemonic"), title),
