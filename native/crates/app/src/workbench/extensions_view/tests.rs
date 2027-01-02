@@ -28,6 +28,10 @@ fn installed_groups_survive_refresh(cx: &mut gpui::TestAppContext) {
         wb.rescan_installed_extensions();
     });
     search(&workbench, cx, "@installed");
+    workbench.update_in(cx, |wb, window, cx| {
+        drop(wb.execute_command("workbench.views.extensions.searchInstalled.focus", Vec::new(), window, cx));
+        assert!(wb.extensions_viewlet.list_focus.is_focused(window));
+    });
     for refresh in [false, true] {
         workbench.update(cx, |wb, cx| {
             if refresh {

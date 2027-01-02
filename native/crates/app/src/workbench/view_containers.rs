@@ -366,7 +366,9 @@ impl Workbench {
         for view in super::extensions_view::VIEW_IDS {
             self.commands.register(format!("{view}.focus"), move |workbench, _, window, cx| {
                 workbench.open_extensions_viewlet(window, cx);
-                if workbench.extensions_viewlet.panes.iter().any(|pane| pane.descriptor.id == view) {
+                if workbench.extensions_viewlet.panes.iter().any(|pane| {
+                    pane.descriptor.id == view || (view == "workbench.views.extensions.searchInstalled" && pane.descriptor.id == "workbench.views.extensions.installedFeatures")
+                }) {
                     window.focus(&workbench.extensions_viewlet.list_focus.clone(), cx);
                 }
                 Outcome::done()
