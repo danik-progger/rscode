@@ -15,12 +15,43 @@ fn default_views_depend_on_installed_extensions() {
     assert_eq!(titles("@sort:updateDate", true), ["Installed"]);
 }
 
+#[gpui::test]
+fn installed_groups_survive_refresh(cx: &mut gpui::TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_stores("installed-groups", json!([]), cx);
+    workbench.update(cx, |wb, _| {
+        for (name, categories) in [("plain", json!([])), ("multi", json!(["Programming Languages", "Themes"])), ("lang", json!(["Programming Languages"]))] {
+            wb.extensions_viewlet.builtins.push(ScannedExtension {
+                id: format!("pub.{name}"), location: fixture.dir.join(name),
+                description: json!({"name": name, "publisher": "pub", "version": "1.0.0", "categories": categories}).into(),
+            });
+        }
+        wb.rescan_installed_extensions();
+    });
+    search(&workbench, cx, "@installed");
+    for refresh in [false, true] {
+        workbench.update(cx, |wb, cx| {
+            if refresh {
+                wb.refresh_extensions_views(cx);
+            }
+            let panes = &wb.extensions_viewlet.panes;
+            assert_eq!(panes.len(), 3);
+            for (pane, id) in panes.iter().zip(["pub.plain", "pub.multi", "pub.lang"]) {
+                assert_eq!(pane.extensions.len(), 1);
+                assert_eq!(pane.extensions[0].identifier().id, id);
+            }
+        });
+    }
+}
+
 #[test]
 fn searches_pick_their_views() {
     assert_eq!(titles("yaml", true), ["Marketplace"]);
     assert_eq!(titles("@popular", true), ["Marketplace"]);
     assert_eq!(titles("category:themes", true), ["Marketplace"]);
-    assert_eq!(titles("@installed", true), ["Installed"]);
+    assert_eq!(titles("@installed", true), ["Features", "Themes", "Programming Languages"]);
+    assert_eq!(installed_group(&[]), "workbench.views.extensions.installedFeatures");
+    assert_eq!(installed_group(&["Other".into(), "themes".into()]), "workbench.views.extensions.installedThemes");
+    assert_eq!(installed_group(&["Programming Languages".into()]), "workbench.views.extensions.installedLanguages");
     assert_eq!(titles("@installed yaml", true), ["Installed"]);
     assert_eq!(titles("@enabled", true), ["Enabled"]);
     assert_eq!(titles("@disabled", true), ["Disabled"]);
