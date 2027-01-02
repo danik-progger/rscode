@@ -270,7 +270,7 @@ impl Workbench {
     }
 
     /// The glyph margin of one line: its breakpoint, the stack frame arrow, or the hint under the pointer.
-    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, uri: Rc<Value>, uri_string: Rc<String>, index: usize, metrics: super::editor_view::EditorMetrics, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn breakpoint_glyph_margin(&self, editor: &OpenEditor, (uri, uri_string): (Rc<Value>, Rc<String>), index: usize, metrics: super::editor_view::EditorMetrics, icon: Option<Div>, cx: &mut Context<Self>) -> AnyElement {
         let line = index as u32 + 1;
         let model = &self.debug.model;
         let debug_active = matches!(self.debug.state(), crate::debug::session::State::Running | crate::debug::session::State::Stopped);
@@ -289,10 +289,15 @@ impl Workbench {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().child(self.breakpoint_icon(icon, 16.)));
             }
             // breakpointEditorContribution.ts `onMouseMove`: the hint only where breakpoints can be set.
-            (None, None) if self.debug_view.hint.as_ref().is_some_and(|(resource, row)| *row == index && resource == uri_string.as_ref()) && self.can_set_breakpoints_in(editor) => {
+            // shortcut: one lane, where glyphMargin.ts puts an extension's icon (center) and a breakpoint (right) side by
+            // side: a breakpoint, a stack frame or a test covers the icon, and the icon the hint; add lanes when both matter.
+            (None, None) if icon.is_none() && self.debug_view.hint.as_ref().is_some_and(|(resource, row)| *row == index && resource == uri_string.as_ref()) && self.can_set_breakpoints_in(editor) => {
                 cell = cell.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.4).child(self.breakpoint_icon("debug-hint", 16.)));
             }
-            (None, None) => cell = cell.children(self.test_glyph(editor, line, cx)),
+            (None, None) => {
+                let test = self.test_glyph(editor, line, cx);
+                cell = cell.children(test.or_else(|| icon.map(|icon| icon.debug_selector(move || format!("gutter-icon-{index}")).into_any_element())));
+            }
             (None, Some(_)) => {}
         }
         if let Some(icon) = frame {

@@ -219,8 +219,21 @@ impl Workbench {
         Ok(())
     }
 
+    /// textEditor.ts updates the code editor's configuration for resource and language overrides too.
+    pub(super) fn surrounding_lines_changed(&mut self, change: &Change) {
+        if change.overrides.is_empty() && !affects(change, "editor.cursorSurroundingLines") && !affects(change, "editor.cursorSurroundingLinesStyle") {
+            return;
+        }
+        for editor in self.editors.all_editors().chain(self.editors.peek_editors.iter().map(|peek| &peek.editor)) {
+            editor.text_model().surrounding_lines.set(None);
+        }
+        self.refresh_surrounding_lines();
+    }
+
     /// `onDidChangeConfiguration` listeners of the workbench for a change already in the settings model.
     pub(super) fn configuration_changed(&mut self, change: &Change, before: Vec<CreationOptions>, cx: &mut Context<Self>) {
+        self.surrounding_lines_changed(change);
+        self.part_grid.layout_settings_changed(change);
         self.host.send_configuration_change(&self.settings.lock().unwrap(), change);
         // `files.exclude`, `explorer.sortOrder`, `explorer.compactFolders`, `explorer.fileNesting.*`: the rows change.
         if let Some(tree) = &self.folder {
@@ -248,6 +261,10 @@ impl Workbench {
         }
         if ["window.glass.opacity", "window.glass.blur"].iter().any(|key| affects(change, key)) {
             self.customize_theme(cx);
+        }
+        if affects(change, "workbench.experimental.modernUI") {
+            self.theme.set_modern_ui(self.modern_ui());
+            self.sync_kwin_blur(cx);
         }
         if affects(change, crate::languages::PREFER_TREE_SITTER) {
             self.refresh_tokenizations(cx);
@@ -318,6 +335,9 @@ impl Workbench {
         if affects(change, "editor.stickyScroll") {
             self.sticky_outline_providers_changed(cx);
         }
+        if affects(change, "editor.occurrencesHighlight") || change.overrides.iter().any(|(_, keys)| keys.iter().any(|key| key == "editor.occurrencesHighlight")) {
+            self.occurrences_highlight_setting_changed();
+        }
         if affects(change, "editor.semanticHighlighting.enabled") {
             self.semantic_tokens_settings_changed(false, cx);
         }
@@ -354,7 +374,7 @@ impl Workbench {
         if affects(change, exthost::stores::REQUEST_TIMEOUT_SETTING) {
             self.apply_extensions_request_timeout();
         }
-        if affects(change, "workbench.editor.limit") && self.ensure_editor_limit(None) {
+        if affects(change, "workbench.editor.limit") && self.ensure_editor_limit(None, cx) {
             self.editors_changed(cx);
         }
         self.settings_editor_configuration_changed(cx);
