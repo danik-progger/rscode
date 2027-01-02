@@ -264,13 +264,14 @@ impl Workbench {
     }
 
     fn gallery_hint_row(&self, sources: &str, cx: &mut Context<Self>) -> Div {
+        let stores = gpui::SharedString::from(crate::nls::localize_args("rscode/workbench/extensions#enabledStores", "Enabled stores: {0}", &[sources]));
         let label = localize_key(Some("vs/workbench/contrib/extensions/browser/extensions.contribution#InstallFromVSIX"), "Install from VSIX...");
         let link = self.text_link("gallery-install-vsix", &label, cx.listener(|workbench, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
             drop(workbench.execute_command("workbench.extensions.action.installVSIX", Vec::new(), window, cx));
         }));
         self.pane_message_line().h(px(ROW_HEIGHT)).flex_col().justify_center()
-            .child(div().whitespace_nowrap().text_ellipsis().overflow_hidden().child(crate::nls::localize_args("rscode/workbench/extensions#enabledStores", "Enabled stores: {0}", &[sources])))
+            .child(div().id("gallery-enabled-stores").role(gpui::Role::Label).aria_label(stores.clone()).whitespace_nowrap().text_ellipsis().overflow_hidden().child(stores))
             .child(link.role(gpui::Role::Link).aria_label(label.into_owned()).track_focus(&self.extensions_viewlet.vsix_focus).focus_visible(|style| style.underline()))
     }
 

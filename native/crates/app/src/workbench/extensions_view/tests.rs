@@ -839,9 +839,14 @@ fn gallery_hint_names_enabled_stores(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn gallery_hint_opens_the_vsix_picker_with_and_without_matches(cx: &mut gpui::TestAppContext) {
     let (_fixture, workbench, cx) = workbench_on_stores("gallery-picker", both(gallery(), gallery()), cx);
+    cx.simulate_accessibility_activation();
     cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
     for (query, empty) in [("toml", false), ("unmatched", true)] {
         search(&workbench, cx, query);
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let tree: Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        assert!(nodes.values().any(|node| node["aria"]["role"] == "Label" && node["aria"]["label"] == "Enabled stores: Open VSX, Mirror"), "{query}");
         workbench.update_in(cx, |wb, window, cx| {
             assert_eq!(wb.extensions_viewlet.panes[0].extensions.is_empty(), empty);
             wb.extensions_viewlet.vsix_focus.focus(window, cx);
