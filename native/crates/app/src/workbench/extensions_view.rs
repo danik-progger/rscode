@@ -1247,6 +1247,9 @@ impl Workbench {
         }
         let local = self.local_extensions();
         let panes = &mut self.extensions_viewlet.panes;
+        let at = |(pane, row): (usize, usize)| panes.get(pane)?.extensions.get(row)?.local.as_ref().map(|local| local.id.clone());
+        let focused = self.extensions_viewlet.focused.and_then(at);
+        let selected = self.extensions_viewlet.selected.and_then(at);
         for pane in panes.iter_mut() {
             pane.extensions.clear();
         }
@@ -1255,6 +1258,11 @@ impl Workbench {
             let pane = panes.iter_mut().find(|pane| pane.descriptor.id == group).expect("all installed groups are visible");
             pane.extensions.push(extension.clone());
         }
+        let locate = |id: String| panes.iter().enumerate().find_map(|(index, pane)| {
+            pane.extensions.iter().position(|ext| ext.local.as_ref().is_some_and(|local| local.id.eq_ignore_ascii_case(&id))).map(|row| (index, row))
+        });
+        self.extensions_viewlet.focused = focused.and_then(locate);
+        self.extensions_viewlet.selected = selected.and_then(locate);
         for index in 0..panes.len() {
             let pane = &mut self.extensions_viewlet.panes[index];
             pane.total = pane.extensions.len();

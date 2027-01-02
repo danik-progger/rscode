@@ -31,6 +31,12 @@ fn installed_groups_survive_refresh(cx: &mut gpui::TestAppContext) {
     workbench.update_in(cx, |wb, window, cx| {
         drop(wb.execute_command("workbench.views.extensions.searchInstalled.focus", Vec::new(), window, cx));
         assert!(wb.extensions_viewlet.list_focus.is_focused(window));
+        assert_eq!(wb.extensions_viewlet.focused, Some((0, 0)));
+        wb.layout_extensions_panes(600., cx);
+        wb.set_pane_expanded(PaneContainer::Extensions, 1, false, cx);
+        drop(wb.execute_command("workbench.views.extensions.installedThemes.focus", Vec::new(), window, cx));
+        assert!(wb.view_pane_expanded(PaneContainer::Extensions, "workbench.views.extensions.installedThemes"));
+        assert_eq!(wb.extensions_viewlet.focused, Some((1, 0)));
     });
     for refresh in [false, true] {
         workbench.update(cx, |wb, cx| {
@@ -45,6 +51,15 @@ fn installed_groups_survive_refresh(cx: &mut gpui::TestAppContext) {
             }
         });
     }
+    workbench.update(cx, |wb, cx| {
+        let theme = wb.extensions_viewlet.builtins.iter_mut().find(|ext| ext.id == "pub.multi").unwrap();
+        Arc::make_mut(&mut theme.description)["categories"] = json!([]);
+        wb.refresh_extensions_views(cx);
+        let (pane, row) = wb.extensions_viewlet.focused.unwrap();
+        assert_eq!(wb.extensions_viewlet.selected, Some((pane, row)));
+        assert_eq!(pane, 0);
+        assert_eq!(wb.extensions_viewlet.panes[pane].extensions[row].identifier().id, "pub.multi");
+    });
 }
 
 #[test]

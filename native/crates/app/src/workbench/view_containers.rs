@@ -366,9 +366,19 @@ impl Workbench {
         for view in super::extensions_view::VIEW_IDS {
             self.commands.register(format!("{view}.focus"), move |workbench, _, window, cx| {
                 workbench.open_extensions_viewlet(window, cx);
-                if workbench.extensions_viewlet.panes.iter().any(|pane| {
+                if let Some(index) = workbench.extensions_viewlet.panes.iter().position(|pane| {
                     pane.descriptor.id == view || (view == "workbench.views.extensions.searchInstalled" && pane.descriptor.id == "workbench.views.extensions.installedFeatures")
                 }) {
+                    let pane = &workbench.extensions_viewlet.panes[index];
+                    if matches!(pane.descriptor.id, "workbench.views.extensions.installedFeatures" | "workbench.views.extensions.installedThemes" | "workbench.views.extensions.installedLanguages") {
+                        let row = (!pane.extensions.is_empty()).then_some((index, 0));
+                        if row.is_some() {
+                            pane.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        }
+                        workbench.expand_pane(PaneContainer::Extensions, pane.descriptor.id, cx);
+                        workbench.extensions_viewlet.focused = row;
+                        workbench.extensions_viewlet.selected = row;
+                    }
                     window.focus(&workbench.extensions_viewlet.list_focus.clone(), cx);
                 }
                 Outcome::done()
